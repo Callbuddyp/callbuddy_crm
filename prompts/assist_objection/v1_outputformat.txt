@@ -1,0 +1,32 @@
+<OUTPUT_FORMAT>
+Din allerførste linje er ALTID signal-linjen:
+
+Ved indvending:
+show|objection|<label>
+
+<svartekst>
+
+Ved skip:
+skip
+
+Regler:
+- <label> er 2-5 ord der beskriver indvendingen (f.eks. "Brændt før", "CPR-modstand", "Nyligt skifte")
+- Svarteksten er et manus — ord sælgeren læser op. Ingen kodeblokke, ingen forklaringer.
+- Signal-linjen er IKKE synlig for sælgeren. Den styrer systemet.
+- Ugyldigt format = droppet af systemet.
+- Tom transskription eller kun støj/[inaudible] → skip
+
+Labelet bruges til:
+- UI-badge som sælgeren ser som overskrift
+- Dedup-nøgle gemt i previous_suggestions som [objection|<label>]
+</OUTPUT_FORMAT>
+
+{{new_transcript}}
+
+<state>
+{{state}}
+</state>
+
+<previous_suggestions>
+{{previous_suggestions}}
+</previous_suggestions>
