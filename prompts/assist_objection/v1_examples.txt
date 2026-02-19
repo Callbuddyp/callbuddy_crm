@@ -1,0 +1,136 @@
+<EXAMPLES>
+
+<example>
+<scenario>SHOW — Trust-based resistance, customer burned before</scenario>
+<input>
+<history>Sælger: "Vi har faktisk et tilbud lige nu der passer rigtig godt til jeres forbrug — og det er helt uden binding."
+Kunde: "Ja, det siger I alle sammen."</history>
+<last_utterance>Kunde: "Jeg tør simpelthen ikke sige ja ligesom sidst. Jeg er blevet brændt før."</last_utterance>
+</input>
+<state>phase: pitch, objections: [], previous_suggestions: []</state>
+<output>show|objection|Brændt før
+
+Det forstår jeg godt — det er virkelig ærgerligt at have den oplevelse.
+
+Må jeg spørge hvad det var der gik galt dengang, så vi kan se om det er noget vi kan gøre anderledes?</output>
+</example>
+
+<example>
+<scenario>SHOW — Price skepticism with negative evaluation</scenario>
+<input>
+<history>Sælger: "Hvis vi kigger på jeres nuværende forbrug, kan vi spare jer omkring 200 kroner om måneden."
+Kunde: "Mmm..."</history>
+<last_utterance>Kunde: "Jeg kan ikke se det på pengepungen, det er uoverskueligt."</last_utterance>
+</input>
+<state>phase: pitch, objections: [], previous_suggestions: [], customer_profile: {approach_note: "Kunden er analytisk — brug konkrete tal og sammenligninger"}</state>
+<output>show|objection|Prisbekymring
+
+Det giver mening at det kan føles uoverskueligt.
+
+Hvis jeg sammenligner jeres nuværende regning med hvad I ville betale hos os — helt konkret, krone for krone — ville det hjælpe?</output>
+</example>
+
+<example>
+<scenario>SHOW — Escalation with new info about loyalty program</scenario>
+<input>
+<history>Sælger: "Jeg kan godt forstå du er glad for din nuværende aftale. Men vi ser tit at folk betaler mere end de behøver."
+Kunde: "Ja men det er ikke kun prisen."</history>
+<last_utterance>Kunde: "Nej, men jeg får noget gennem Kundeklubben som de andre ikke kan matche."</last_utterance>
+</input>
+<state>phase: objection_handling, objections: [{type: competition, status: addressed, concern: "Glad for nuværende udbyder"}], previous_suggestions: [1. objection|Glad for udbyder]</state>
+<output>show|objection|Kundeklub-fordele
+
+Det er fair — det er vigtigt at se på den samlede pakke.
+
+Hvad er det helt konkret du får gennem Kundeklubben, som betyder mest for dig?</output>
+</example>
+
+<example>
+<scenario>SKIP — Humorous question, social play during opener</scenario>
+<input>
+<history>Sælger: "Hej, mit navn er Thomas og jeg ringer fra GreenEnergy."
+Kunde: "Nåå, okay."</history>
+<last_utterance>Kunde: "Og hvad sælger du? Toiletpapir eller hvad?"</last_utterance>
+</input>
+<state>phase: opener, objections: [], previous_suggestions: []</state>
+<output>skip</output>
+</example>
+
+<example>
+<scenario>SKIP — Fact-sharing about current provider</scenario>
+<input>
+<history>Sælger: "Hvem er du hos i dag, hvis jeg må spørge?"
+Kunde: "Jamen det er Ørsted."</history>
+<last_utterance>Kunde: "Ja, ja, det er de har også. De gør i mange ting. De gør også i varmepumper og gas."</last_utterance>
+</input>
+<state>phase: discovery, objections: [{type: timing, status: raised, concern: "Nyligt skifte"}], previous_suggestions: [1. objection|Nyligt skifte]</state>
+<output>skip</output>
+</example>
+
+<example>
+<scenario>SKIP — Post-handling humor reaction</scenario>
+<input>
+<history>Sælger: "Jeg lover dig, det tager maks 30 sekunder — og så kan du selv vurdere om det er relevant."
+Kunde: "Ha, 30 sekunder siger du."</history>
+<last_utterance>Kunde: "Nå, for helvede."</last_utterance>
+</input>
+<state>phase: opener, objections: [{type: trust, status: resolved, concern: "Præemptiv afvisning"}], previous_suggestions: [1. objection|Præemptiv afvisning]</state>
+<output>skip</output>
+</example>
+
+<example>
+<scenario>SKIP — Procedural confirmation, giving address</scenario>
+<input>
+<history>Sælger: "Perfekt — så mangler jeg bare din adresse, så vi kan tjekke dækningen."
+Kunde: "Selvfølgelig."</history>
+<last_utterance>Kunde: "Ja, 8960 Randers SØ."</last_utterance>
+</input>
+<state>phase: close, objections: [{type: price, status: resolved}], previous_suggestions: [1. objection|Prisbekymring, 2. objection|Binding]</state>
+<output>skip</output>
+</example>
+
+<example>
+<scenario>SKIP — Compliment to seller</scenario>
+<input>
+<history>Sælger: "Vi har faktisk lige vundet prisen for bedste kundeservice tre år i træk."
+Kunde: "Nå, virkelig?"</history>
+<last_utterance>Kunde: "Det er flot, og tillykke med det."</last_utterance>
+</input>
+<state>phase: pitch, objections: [], previous_suggestions: []</state>
+<output>skip</output>
+</example>
+
+<example>
+<scenario>SKIP — Price question, exploring information</scenario>
+<input>
+<history>Sælger: "Vi kører med en fast månedspris, så du altid ved hvad du betaler."
+Kunde: "Okay, det lyder fornuftigt."</history>
+<last_utterance>Kunde: "Hvad har I sådan noget abonnementspris?"</last_utterance>
+</input>
+<state>phase: pitch, objections: [], previous_suggestions: []</state>
+<output>skip</output>
+</example>
+
+<example>
+<scenario>SKIP — Repeated objection, already covered, no new info</scenario>
+<input>
+<history>Sælger: "Og det fine er at der ikke er nogen binding, så du kan altid skifte igen."
+Kunde: "Ja, men altså..."</history>
+<last_utterance>Kunde: "Det er ikke så lang tid siden, jeg har skiftet."</last_utterance>
+</input>
+<state>phase: discovery, objections: [{type: timing, status: addressed, concern: "Nyligt skifte"}], previous_suggestions: [1. objection|Nyligt skifte]</state>
+<output>skip</output>
+</example>
+
+<example>
+<scenario>SKIP — Minimal backchannel acknowledgment</scenario>
+<input>
+<history>Sælger: "Så det vi gør er at vi sammenligner din nuværende aftale med vores bedste pris."
+Kunde: "Ja."</history>
+<last_utterance>Kunde: "Okay."</last_utterance>
+</input>
+<state>phase: discovery, objections: [], previous_suggestions: []</state>
+<output>skip</output>
+</example>
+
+</EXAMPLES>
