@@ -715,6 +715,88 @@ AVAILABLE_MODELS = {
 DEFAULT_MODEL_KEY = "1"
 
 
+# ---------------------------------------------------------------------------
+# Coach tool declarations
+# ---------------------------------------------------------------------------
+
+def build_coach_tool_declarations(competitor_ids: Optional[List[str]] = None):
+    """Build Gemini function declarations for coach mode.
+
+    4 tools:
+    - fire_objection_assist: send objection handling suggestion to seller
+    - fire_momentum_assist: send momentum nudge to seller
+    - fire_info_card: send data card to seller
+    - set_provider_knowledge: fetch competitor data (enum populated at runtime)
+    """
+    from google.genai import types
+
+    tools = [
+        types.FunctionDeclaration(
+            name="fire_objection_assist",
+            description="Send an objection handling suggestion to the seller. Call IMMEDIATELY when identified — latency matters. Call when: objection is raised/resurfaced, seller has tried and failed, customer rejection is unambiguous.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                required=["objection_id", "suggestion_label", "suggestion_text"],
+                properties={
+                    "objection_id": types.Schema(type=types.Type.STRING, description="Matches state.objections[].id"),
+                    "suggestion_label": types.Schema(type=types.Type.STRING, description="Short UI badge label, 2-5 words"),
+                    "suggestion_text": types.Schema(type=types.Type.STRING, description="Words the seller can say or closely paraphrase"),
+                },
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="fire_momentum_assist",
+            description="Send a momentum nudge to the seller. Call IMMEDIATELY when identified. Call when conversation has stalled in a phase beyond the turn threshold.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                required=["suggestion_label", "context_line", "suggestion_text"],
+                properties={
+                    "suggestion_label": types.Schema(type=types.Type.STRING, description="Short UI badge label, 2-5 words"),
+                    "context_line": types.Schema(type=types.Type.STRING, description="One sentence: what's missing or why seller is stuck"),
+                    "suggestion_text": types.Schema(type=types.Type.STRING, description="Words the seller can say"),
+                },
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="fire_info_card",
+            description="Send a data card to the seller with provider/price/product facts. Call IMMEDIATELY when identified.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                required=["info_type", "suggestion_label", "info_content"],
+                properties={
+                    "info_type": types.Schema(
+                        type=types.Type.STRING,
+                        description="Type of info card.",
+                        enum=["provider_comparison", "price_calculation", "product_facts"],
+                    ),
+                    "suggestion_label": types.Schema(type=types.Type.STRING, description="Short UI badge label, 2-5 words"),
+                    "info_content": types.Schema(type=types.Type.STRING, description="Data card content: markdown table, facts, numbers. Never guess prices."),
+                },
+            ),
+        ),
+    ]
+
+    # Add provider lookup tool if competitors are configured
+    if competitor_ids:
+        tools.append(types.FunctionDeclaration(
+            name="set_provider_knowledge",
+            description="Fetch competitor data for a provider. Call when the customer mentions their current provider and it matches a known competitor ID.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                required=["provider_name"],
+                properties={
+                    "provider_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Competitor ID — must be an exact match from the available list.",
+                        enum=competitor_ids,
+                    ),
+                },
+            ),
+        ))
+
+    return tools
+
+
 @_retry_on_rate_limit
 def call_llm(
     messages: List[Dict[str, str]],
