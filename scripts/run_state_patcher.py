@@ -1862,8 +1862,9 @@ def main() -> None:
     print(f"  {C.CYAN}1{C.RESET}) Single dataset (from Langfuse)")
     print(f"  {C.CYAN}2{C.RESET}) Single conversation (from processed_conversations/)")
     print(f"  {C.CYAN}3{C.RESET}) All conversations (from processed_conversations/)")
+    print(f"  {C.CYAN}4{C.RESET}) Coach mode (state + coaching, from processed_conversations/)")
     mode_choice = prompt_string("Select mode", default="2")
-    if mode_choice not in ("1", "2", "3"):
+    if mode_choice not in ("1", "2", "3", "4"):
         error(f"Invalid choice '{mode_choice}'. Using default.")
         mode_choice = "2"
 
@@ -1881,28 +1882,35 @@ def main() -> None:
             os.environ.setdefault(key, val)
 
     # Fetch prompt config (json_schema + initial_state)
-    info(f"Fetching prompt config for '{prompt_name}'...")
-    prompt_obj = _with_rate_limit_backoff(
-        lambda: langfuse_client.get_prompt(name=prompt_name, type="chat")
-    )
-    prompt_version = prompt_obj.version
-    prompt_config = prompt_obj.config or {}
+    # Coach mode (4) may use local files — defer config loading to mode handler
+    prompt_version = 0
+    json_schema = None
+    initial_state = None
+    phase_checkpoints = None
 
-    json_schema = prompt_config.get("json_schema")
-    if not json_schema:
-        error("Prompt config missing 'json_schema'.")
-        sys.exit(1)
+    if mode_choice != "4":
+        info(f"Fetching prompt config for '{prompt_name}'...")
+        prompt_obj = _with_rate_limit_backoff(
+            lambda: langfuse_client.get_prompt(name=prompt_name, type="chat")
+        )
+        prompt_version = prompt_obj.version
+        prompt_config = prompt_obj.config or {}
 
-    initial_state = prompt_config.get("initial_state")
-    if not initial_state:
-        error("Prompt config missing 'initial_state'.")
-        sys.exit(1)
+        json_schema = prompt_config.get("json_schema")
+        if not json_schema:
+            error("Prompt config missing 'json_schema'.")
+            sys.exit(1)
 
-    phase_checkpoints = prompt_config.get("phase_checkpoints")
-    if phase_checkpoints:
-        info(f"Loaded phase_checkpoints for {len(phase_checkpoints)} phases")
+        initial_state = prompt_config.get("initial_state")
+        if not initial_state:
+            error("Prompt config missing 'initial_state'.")
+            sys.exit(1)
 
-    success("Loaded json_schema and initial_state from prompt config")
+        phase_checkpoints = prompt_config.get("phase_checkpoints")
+        if phase_checkpoints:
+            info(f"Loaded phase_checkpoints for {len(phase_checkpoints)} phases")
+
+        success("Loaded json_schema and initial_state from prompt config")
 
     # Load campaign context
     campaign_context = load_campaign_context(base_dir)
@@ -1996,21 +2004,24 @@ def main() -> None:
             warn(f"File not found: {json_path}")
 
     # Patch schema with real competitor enum (or remove op if no competitors)
-    json_schema = patch_schema_competitor_enum(json_schema, competitor_ids)
-    if competitor_ids:
-        info(f"Patched schema: set_provider_knowledge enum = {competitor_ids}")
-    else:
-        info("Patched schema: removed set_provider_knowledge (no competitors)")
+    # Coach mode handles its own schema setup
+    response_format = None
+    if json_schema is not None:
+        json_schema = patch_schema_competitor_enum(json_schema, competitor_ids)
+        if competitor_ids:
+            info(f"Patched schema: set_provider_knowledge enum = {competitor_ids}")
+        else:
+            info("Patched schema: removed set_provider_knowledge (no competitors)")
 
-    # Rebuild response_format with patched schema
-    response_format = {
-        "type": "json_schema",
-        "json_schema": {
-            "name": "state_patches",
-            "schema": json_schema,
-            "strict": True,
-        },
-    }
+        # Rebuild response_format with patched schema
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "state_patches",
+                "schema": json_schema,
+                "strict": True,
+            },
+        }
 
     if mode_choice == "1":
         # --- Single dataset mode ---
@@ -2146,7 +2157,7 @@ def main() -> None:
             valid_competitor_ids=competitor_ids,
         )
 
-    else:
+    elif mode_choice == "3":
         # --- All conversations mode ---
         convs = load_all_processed_conversations(base_dir)
         if not convs:
@@ -2216,6 +2227,137 @@ def main() -> None:
                 phase_checkpoints=phase_checkpoints,
                 provider_lookup=provider_lookup,
             )
+
+    elif mode_choice == "4":
+        # --- Coach mode (state + coaching with tool calling) ---
+        llm_model = "gemini-3-flash-preview"
+        model_label = "Gemini 3 Flash (Coach Mode)"
+        llm_client_kwargs = {}
+        info("Coach mode: using Gemini Flash with tool calling")
+
+        # Prompt source selection
+        prompt_source = prompt_choice("Prompt source?", ["Langfuse", "Local file"])
+
+        if prompt_source == "Local file":
+            prompt_dir = _PROJECT_ROOT / "prompts" / prompt_name
+            if not prompt_dir.exists():
+                error(f"Prompt directory not found: {prompt_dir}")
+                sys.exit(1)
+            local_version = int(prompt_string("Prompt version", default="1"))
+            prompt_version = local_version
+
+            # Load config from local file
+            config_path = prompt_dir / f"v{local_version}_config.json"
+            if not config_path.exists():
+                error(f"Config file not found: {config_path}")
+                sys.exit(1)
+            with config_path.open("r", encoding="utf-8") as f:
+                prompt_config = json.load(f)
+            json_schema = prompt_config.get("json_schema")
+            initial_state = prompt_config.get("initial_state")
+            if not json_schema or not initial_state:
+                error("Config missing json_schema or initial_state")
+                sys.exit(1)
+            success(f"Loaded local config: {config_path}")
+
+            # Build compile function for local files
+            def _compile_local(name, variables):
+                return compile_prompt_local(prompt_dir, local_version, variables)
+            compile_fn = _compile_local
+
+        else:
+            # Fetch from Langfuse
+            info(f"Fetching prompt config for '{prompt_name}'...")
+            prompt_obj = _with_rate_limit_backoff(
+                lambda: langfuse_client.get_prompt(name=prompt_name, type="chat")
+            )
+            prompt_version = prompt_obj.version
+            prompt_config = prompt_obj.config or {}
+            json_schema = prompt_config.get("json_schema")
+            initial_state = prompt_config.get("initial_state")
+            if not json_schema or not initial_state:
+                error("Prompt config missing json_schema or initial_state")
+                sys.exit(1)
+            success("Loaded json_schema and initial_state from Langfuse")
+
+            def _compile_langfuse(name, variables):
+                return compile_prompt(langfuse_client, name, variables)
+            compile_fn = _compile_langfuse
+
+        # Patch schema and build response format for coach mode
+        json_schema = patch_schema_competitor_enum(json_schema, competitor_ids)
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "state_patches",
+                "schema": json_schema,
+                "strict": True,
+            },
+        }
+
+        # Select conversation
+        convs = load_all_processed_conversations(base_dir)
+        if not convs:
+            error("No processed conversations found.")
+            sys.exit(1)
+
+        print(f"\n{C.BOLD}Available conversations:{C.RESET}")
+        for i, (audio_name, audio_stem, conv) in enumerate(convs, 1):
+            print(f"  {C.CYAN}{i}{C.RESET}) {audio_stem} ({len(conv.utterances)} utterances)")
+        conv_choice = prompt_string("Select conversation", default="1")
+        try:
+            conv_idx = int(conv_choice) - 1
+            if not (0 <= conv_idx < len(convs)):
+                raise ValueError
+        except ValueError:
+            error(f"Invalid choice '{conv_choice}'.")
+            sys.exit(1)
+
+        audio_name, audio_stem, conv = convs[conv_idx]
+        labels = speaker_label_map(audio_stem, speaker_map)
+        cid = get_customer_speaker_id(audio_stem, speaker_map)
+        utterance_indices = compute_customer_utterance_indices(conv.utterances, cid)
+
+        run_name = f"coach_{audio_stem}_v{prompt_version}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        coach_output_dir = _PROJECT_ROOT / "experiments" / "elg_b2c_coach_state_patcher"
+
+        # Summary + confirm
+        header("Coach Experiment Summary")
+        print(f"  Mode:         {C.CYAN}Coach (state + coaching){C.RESET}")
+        print(f"  Conversation: {C.CYAN}{audio_stem}{C.RESET} ({len(conv.utterances)} utterances, {len(utterance_indices)} steps)")
+        print(f"  Prompt:       {C.CYAN}{prompt_name} (v{prompt_version}){C.RESET}")
+        print(f"  Source:       {C.CYAN}{prompt_source}{C.RESET}")
+        print(f"  Model:        {C.CYAN}{model_label}{C.RESET}")
+        print(f"  Campaign:     {base_dir}")
+        print(f"  Competitors:  {C.CYAN}{len(competitor_ids)}{C.RESET}")
+        print(f"  Output:       {coach_output_dir}")
+        print(f"  Run name:     {C.CYAN}{run_name}{C.RESET}")
+        print()
+
+        if not prompt_confirm("Proceed?"):
+            info("Aborted.")
+            sys.exit(0)
+
+        header("Running Coach Experiment")
+        run_coach_experiment(
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            llm_model=llm_model,
+            llm_client_kwargs=llm_client_kwargs,
+            response_format=response_format,
+            initial_state=initial_state,
+            utterance_indices=utterance_indices,
+            utterances=conv.utterances,
+            labels=labels,
+            audio_name=audio_name,
+            campaign_context=campaign_context,
+            output_dir=coach_output_dir,
+            run_name=run_name,
+            model_label=model_label,
+            compile_fn=compile_fn,
+            provider_lookup=provider_lookup,
+            valid_competitor_ids=competitor_ids,
+        )
 
     # Flush Langfuse to ensure all traces are sent
     langfuse_client.flush()
