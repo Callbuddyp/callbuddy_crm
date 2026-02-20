@@ -1,0 +1,142 @@
+{
+    "json_schema": {
+        "type": "object",
+        "required": [
+            "patches"
+        ],
+        "properties": {
+            "patches": {
+                "type": "array",
+                "description": "List of discrete patches to apply. Each patch is a typed operation. Most steps should produce 0 patches. Only include the fields relevant to the chosen op.",
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "op"
+                    ],
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": [
+                                "set_phase",
+                                "add_phase_note",
+                                "set_customer_identity",
+                                "update_approach_note",
+                                "add_objection",
+                                "update_objection",
+                                "set_provider_knowledge"
+                            ],
+                            "description": "The patch operation type. Only include the fields relevant to the chosen op."
+                        },
+                        "phase": {
+                            "type": "string",
+                            "enum": [
+                                "opener",
+                                "discovery",
+                                "pitch",
+                                "objection_handling",
+                                "close"
+                            ],
+                            "description": "[set_phase] Target phase."
+                        },
+                        "key": {
+                            "type": "string",
+                            "description": "[add_phase_note] snake_case key. Same key in the active phase replaces existing value."
+                        },
+                        "value": {
+                            "type": "string",
+                            "description": "[add_phase_note] Concise paraphrased value. Never copy raw ASR."
+                        },
+                        "disc_primary": {
+                            "type": "string",
+                            "enum": [
+                                "D",
+                                "I",
+                                "S",
+                                "C"
+                            ],
+                            "description": "[set_customer_identity] Primary DISC type."
+                        },
+                        "disc_secondary": {
+                            "type": "string",
+                            "enum": [
+                                "D",
+                                "I",
+                                "S",
+                                "C",
+                                "none"
+                            ],
+                            "description": "[set_customer_identity] Secondary DISC type, or 'none'."
+                        },
+                        "communication_style": {
+                            "type": "string",
+                            "description": "[set_customer_identity] How to communicate with this customer. Stable."
+                        },
+                        "resistance_style": {
+                            "type": "string",
+                            "description": "[set_customer_identity] How this customer expresses pushback. Stable."
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "[update_approach_note] Strategic compass. ~50 words max. Replaces entire approach note."
+                        },
+                        "id": {
+                            "type": "string",
+                            "description": "[add_objection, update_objection] Stable snake_case identifier."
+                        },
+                        "type": {
+                            "type": "string",
+                            "enum": [
+                                "price",
+                                "trust",
+                                "timing",
+                                "need",
+                                "competition",
+                                "authority",
+                                "other"
+                            ],
+                            "description": "[add_objection] Objection category."
+                        },
+                        "concern": {
+                            "type": "string",
+                            "description": "[add_objection] Paraphrased core concern."
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": [
+                                "raised",
+                                "addressed",
+                                "resolved",
+                                "resurfaced"
+                            ],
+                            "description": "[add_objection] Always 'raised'. [update_objection] raised/addressed/resolved/resurfaced."
+                        },
+                        "resolution": {
+                            "type": "string",
+                            "description": "[update_objection] What resolved it. Only when status is 'resolved'."
+                        },
+                        "provider_name": {
+                            "type": "string",
+                            "enum": [
+                                "__DYNAMIC_COMPETITOR_ENUM__"
+                            ],
+                            "description": "[set_provider_knowledge] Competitor ID. Enum injected at runtime."
+                        }
+                    }
+                }
+            }
+        }
+    },
+    "initial_state": {
+        "phases": [
+            {
+                "phase": "opener",
+                "notes": []
+            }
+        ],
+        "current_phase": "opener",
+        "customer_identity": null,
+        "approach_note": null,
+        "objections": [],
+        "provider_knowledge": null
+    }
+}
