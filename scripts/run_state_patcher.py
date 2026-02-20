@@ -241,6 +241,21 @@ def prompt_confirm(question: str, default: bool = True) -> bool:
     return raw in ("y", "yes")
 
 
+def prompt_choice(question: str, options: List[str]) -> str:
+    print(f"\n{C.BOLD}{question}{C.RESET}")
+    for i, opt in enumerate(options, 1):
+        print(f"  {C.CYAN}{i}{C.RESET}. {opt}")
+    while True:
+        raw = input(f"{C.DIM}> {C.RESET}").strip()
+        try:
+            idx = int(raw)
+            if 1 <= idx <= len(options):
+                return options[idx - 1]
+        except ValueError:
+            pass
+        warn("Invalid choice, try again.")
+
+
 # ---------------------------------------------------------------------------
 # State management
 # ---------------------------------------------------------------------------
@@ -258,10 +273,43 @@ def upsert_by(array: List[dict], match_field: str, new_item: dict) -> None:
 
 
 def _phase_notes_key(state: Dict[str, Any]) -> str:
-    """Return the state key for phase notes (supports both v8 and v9 schemas)."""
+    """Return the state key for phase notes (supports v8/v9/v14 schemas)."""
     if "current_phase_notes" in state:
         return "current_phase_notes"
+    if "phase_notes" in state:
+        return "phase_notes"
     return "phase_progress"
+
+
+def _is_v15_state(state: Dict[str, Any]) -> bool:
+    """Detect v15 state structure (has 'phases' list and 'current_phase')."""
+    return isinstance(state.get("phases"), list) and "current_phase" in state
+
+
+# v15 field whitelist per op — applier-side enforcement
+_V15_FIELD_WHITELIST: Dict[str, set] = {
+    "set_phase": {"op", "phase"},
+    "add_phase_note": {"op", "key", "value"},
+    "set_customer_identity": {"op", "disc_primary", "disc_secondary", "communication_style", "resistance_style"},
+    "update_approach_note": {"op", "note"},
+    "add_objection": {"op", "id", "type", "concern", "status"},
+    "update_objection": {"op", "id", "status", "resolution"},
+    "set_provider_knowledge": {"op", "provider_name"},
+}
+
+_V15_VALID_OPS = set(_V15_FIELD_WHITELIST.keys())
+
+
+def _strip_invalid_fields(patch: dict) -> dict:
+    """Strip fields not in the whitelist for this op. Returns cleaned patch."""
+    op = patch.get("op")
+    allowed = _V15_FIELD_WHITELIST.get(op)
+    if allowed is None:
+        return patch
+    stripped = {k: v for k, v in patch.items() if k not in allowed}
+    if stripped:
+        warn(f"Stripped invalid fields from {op}: {list(stripped.keys())}")
+    return {k: v for k, v in patch.items() if k in allowed}
 
 
 def apply_patches(
@@ -269,46 +317,89 @@ def apply_patches(
     patch_list: List[dict],
     phase_checkpoints: Optional[Dict[str, List[str]]] = None,
     provider_lookup: Optional[Callable[[str], Optional[str]]] = None,
+    valid_competitor_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Apply patch operations to state. Supports both v7 and v8 schemas."""
+    """Apply patch operations to state. Supports v7–v15 schemas."""
     state = deep_copy_state(state)
+    is_v15 = _is_v15_state(state)
+
     for patch in patch_list:
         op = patch.get("op")
+
+        # v15: enforce op whitelist and field whitelist
+        if is_v15:
+            if op not in _V15_VALID_OPS:
+                warn(f"Rejected unknown op: {op}")
+                continue
+            patch = _strip_invalid_fields(patch)
+
         if op == "set_phase":
             new_phase = patch["phase"]
-            # v8 new format: append phase entry with null checkpoints to phase_log
-            if "phase_log" in state:
+            if is_v15:
+                # v15: append new phase entry, retain notes in completed phase
+                state["phases"].append({"phase": new_phase, "notes": []})
+                state["current_phase"] = new_phase
+            elif "phase_log" in state:
+                # v8 format
                 entry: Dict[str, Any] = {"phase": new_phase}
                 if phase_checkpoints and new_phase in phase_checkpoints:
                     for ck in phase_checkpoints[new_phase]:
                         entry[ck] = None
                 state["phase_log"].append(entry)
-            # v8/v9 format: archive current phase notes into phase_history
-            elif "phase_history" in state and ("current_phase_notes" in state or "phase_progress" in state):
+            elif "phase_history" in state:
+                # v9–v13 format
                 pn_key = _phase_notes_key(state)
                 old_phase = state.get("phase", "unknown")
                 history_entry: Dict[str, Any] = {
                     "phase": old_phase,
-                    "notes": list(state[pn_key]),
+                    "notes": list(state.get(pn_key, [])),
                 }
                 summary = patch.get("completed_phase_summary")
                 if summary:
                     history_entry["summary"] = summary
                 state["phase_history"].append(history_entry)
                 state[pn_key] = []
-            state["phase"] = new_phase
+                state["phase"] = new_phase
+            else:
+                # v14: no phase_history, just clear phase notes
+                pn_key = _phase_notes_key(state)
+                if pn_key in state:
+                    state[pn_key] = []
+                state["phase"] = new_phase
         elif op in ("add_phase_progress", "add_phase_note"):
-            # v8 new format: key + note → fill checkpoint in phase_log
-            if "phase_log" in state and state["phase_log"]:
+            if is_v15:
+                # v15: upsert key-value note into active phase's notes
+                key = patch.get("key")
+                value = patch.get("value")
+                if key and value and state["phases"]:
+                    active_notes = state["phases"][-1]["notes"]
+                    # Upsert by key
+                    for i, note in enumerate(active_notes):
+                        if note.get("key") == key:
+                            active_notes[i] = {"key": key, "value": value}
+                            break
+                    else:
+                        active_notes.append({"key": key, "value": value})
+            elif "phase_log" in state and state["phase_log"]:
+                # v8 format
                 key = patch.get("key")
                 note = patch.get("note")
                 if key:
                     state["phase_log"][-1][key] = note
-            # item string → append to current_phase_notes / phase_progress
             else:
+                # v14: item string → append to phase notes list
                 pn_key = _phase_notes_key(state)
                 if pn_key in state and patch.get("item"):
                     state[pn_key].append(patch["item"])
+        elif op == "update_conversation_arc":
+            # v14: replace entire conversation arc
+            state["conversation_arc"] = patch.get("arc", "")
+        elif op == "set_customer_identity":
+            state["customer_identity"] = {
+                k: v for k, v in patch.items() if k != "op"
+            }
+        elif op == "update_approach_note":
+            state["approach_note"] = patch.get("note", "")
         elif op == "upsert_customer_fact":
             item = {k: v for k, v in patch.items() if k != "op"}
             upsert_by(state["customer_facts"], "key", item)
@@ -331,14 +422,20 @@ def apply_patches(
                     break
             else:
                 warn(f"update_objection: no objection with id='{obj_id}'")
+        elif op == "add_trust_signal":
+            # v14: append to trust_trajectory
+            item = {k: v for k, v in patch.items() if k != "op"}
+            if "trust_trajectory" in state:
+                state["trust_trajectory"].append(item)
         elif op == "add_sentiment_shift":
             # v7 compat
             if "sentiment_log" in state:
                 item = {k: v for k, v in patch.items() if k != "op"}
                 state["sentiment_log"].append(item)
         elif op == "add_commitment":
-            item = {k: v for k, v in patch.items() if k != "op"}
-            state["commitments"].append(item)
+            if "commitments" in state:
+                item = {k: v for k, v in patch.items() if k != "op"}
+                state["commitments"].append(item)
         elif op == "add_observation":
             # v7 compat
             if "observations" in state:
@@ -346,13 +443,17 @@ def apply_patches(
                 if len(state["observations"]) > 10:
                     state["observations"] = state["observations"][-10:]
         elif op == "update_customer_profile":
-            state["customer_profile"] = {
-                k: v for k, v in patch.items() if k != "op"
-            }
+            # v9–v13 compat
+            if "customer_profile" in state:
+                state["customer_profile"] = {
+                    k: v for k, v in patch.items() if k != "op"
+                }
         elif op == "set_provider_knowledge":
             provider_name = patch.get("provider_name")
             if not provider_name:
                 warn("set_provider_knowledge: missing provider_name")
+            elif is_v15 and valid_competitor_ids and provider_name not in valid_competitor_ids:
+                warn(f"set_provider_knowledge: '{provider_name}' not in valid competitor list, rejected")
             elif state.get("provider_knowledge") is not None:
                 warn(f"set_provider_knowledge: already set, ignoring duplicate for '{provider_name}'")
             elif provider_lookup is None:
@@ -382,27 +483,42 @@ def patch_schema_competitor_enum(
 ) -> Dict[str, Any]:
     """Patch the JSON schema to inject real competitor IDs into set_provider_knowledge enum.
 
-    If competitor_ids is empty, removes the set_provider_knowledge op entirely.
+    If competitor_ids is empty, removes set_provider_knowledge entirely.
+    Supports two schema layouts:
+      - Per-op arrays: top-level properties keyed by op name (set_provider_knowledge)
+      - Legacy patches array: single "patches" array with op discriminator
     Returns a deep copy with modifications applied.
     """
     schema = copy.deepcopy(json_schema)
-    one_of = schema["properties"]["patches"]["items"]["oneOf"]
+    top_props = schema.get("properties", {})
 
-    provider_op_idx = None
-    for i, op_schema in enumerate(one_of):
-        props = op_schema.get("properties", {})
-        op_enum = props.get("op", {}).get("enum", [])
-        if "set_provider_knowledge" in op_enum:
-            provider_op_idx = i
-            break
-
-    if provider_op_idx is None:
+    # --- Per-op array layout (new) ---
+    if "set_provider_knowledge" in top_props:
+        if not competitor_ids:
+            del top_props["set_provider_knowledge"]
+        else:
+            item_props = (
+                top_props["set_provider_knowledge"]
+                .get("items", {})
+                .get("properties", {})
+            )
+            if "provider_name" in item_props:
+                item_props["provider_name"]["enum"] = competitor_ids
         return schema
 
-    if not competitor_ids:
-        one_of.pop(provider_op_idx)
-    else:
-        one_of[provider_op_idx]["properties"]["provider_name"]["enum"] = competitor_ids
+    # --- Legacy patches array layout ---
+    if "patches" in top_props:
+        item_props = top_props["patches"]["items"].get("properties", {})
+        if "provider_name" not in item_props:
+            return schema
+        if not competitor_ids:
+            op_enum = item_props.get("op", {}).get("enum", [])
+            if "set_provider_knowledge" in op_enum:
+                op_enum.remove("set_provider_knowledge")
+            del item_props["provider_name"]
+        else:
+            item_props["provider_name"]["enum"] = competitor_ids
+        return schema
 
     return schema
 
@@ -526,6 +642,24 @@ def build_transcript_variables(
 # LLM interaction
 # ---------------------------------------------------------------------------
 
+_KNOWN_OPS = {
+    "set_phase", "add_phase_note", "add_phase_progress",
+    "update_conversation_arc", "set_customer_identity", "update_approach_note",
+    "upsert_customer_fact", "upsert_pain_point", "upsert_value_prop",
+    "add_objection", "update_objection", "add_trust_signal",
+    "add_commitment", "add_sentiment_shift", "add_observation",
+    "update_customer_profile", "set_provider_knowledge",
+}
+
+
+def _is_per_op_response(parsed: dict) -> bool:
+    """Return True if parsed dict looks like per-op array layout."""
+    return any(
+        k in _KNOWN_OPS and isinstance(v, list)
+        for k, v in parsed.items()
+    )
+
+
 def parse_patch_response(raw_text: str) -> List[dict]:
     """Strip code fences / thinking tags, parse JSON, extract patches list."""
     text = raw_text.strip()
@@ -546,9 +680,18 @@ def parse_patch_response(raw_text: str) -> List[dict]:
     if isinstance(parsed, list):
         return parsed
     if isinstance(parsed, dict):
-        # Direct "patches" key
+        # Direct "patches" key (legacy single-array schema)
         if "patches" in parsed:
             return parsed["patches"]
+        # Per-op array layout: {"set_phase": [...], "upsert_customer_fact": [...], ...}
+        # Flatten into [{op: "set_phase", ...}, {op: "upsert_customer_fact", ...}, ...]
+        if _is_per_op_response(parsed):
+            flat: List[dict] = []
+            for op_name, items in parsed.items():
+                if isinstance(items, list):
+                    for item in items:
+                        flat.append({"op": op_name, **item})
+            return flat
         # Thinking models may nest: {"thinking": "...", "result": {"patches": [...]}}
         for val in parsed.values():
             if isinstance(val, list) and (not val or isinstance(val[0], dict)):
@@ -564,7 +707,8 @@ AVAILABLE_MODELS = {
     "3": {"provider": "gemini", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash"},
     "4": {"provider": "fireworks", "model": "accounts/fireworks/models/kimi-k2-thinking", "label": "Kimi K2 Thinking (Fireworks)"},
     "5": {"provider": "vertex", "model": "publishers/moonshotai/models/kimi-k2-thinking-maas", "label": "Kimi K2 Thinking (Vertex AI)"},
-    "6": {"provider": "gemini-lite", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Budget 1024 Thinking)"},
+    "6": {"provider": "gemini-low", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Low Thinking)"},
+    "9": {"provider": "gemini-medium", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Medium Thinking)"},
     "7": {"provider": "fireworks-lite", "model": "accounts/fireworks/models/kimi-k2-thinking", "label": "Kimi K2 Thinking (Fireworks, Budget 1024)"},
     "8": {"provider": "fireworks", "model": "accounts/fireworks/models/glm-4p7-flash", "label": "GLM-4p7 Flash (Fireworks)"},
 }
@@ -690,7 +834,7 @@ def call_llm(
 # Tool-calling support
 # ---------------------------------------------------------------------------
 
-_TOOL_SUPPORTED_PROVIDERS = ("gemini", "gemini-lite", "vertex", "fireworks", "fireworks-lite")
+_TOOL_SUPPORTED_PROVIDERS = ("gemini", "gemini-low", "gemini-medium", "vertex", "fireworks", "fireworks-lite")
 
 
 
@@ -943,6 +1087,147 @@ def call_llm_with_tools_openai(
     raise ValueError(f"Tool-calling loop exhausted {max_turns} turns without text response")
 
 
+@_retry_on_rate_limit
+def call_llm_with_multi_tools(
+    messages: List[Dict[str, str]],
+    model: str,
+    tool_declarations: List,
+    tool_handler: Callable[[str, dict], str],
+    client_kwargs: Optional[Dict] = None,
+    response_format: Optional[Dict] = None,
+    provider: str = "gemini",
+    max_tool_calls: int = 4,
+) -> Dict[str, Any]:
+    """Call Gemini with multiple tools. Generic tool dispatch by name.
+
+    Args:
+        tool_declarations: List of types.FunctionDeclaration objects.
+        tool_handler: Callable taking (tool_name, args_dict) -> response string.
+        max_tool_calls: Maximum tool calls before forcing JSON output.
+
+    Returns {"content": str, "ttft_ms": float, "e2e_ms": float, "tool_calls": list}.
+    """
+    from google import genai
+    from google.genai import types
+
+    if provider == "vertex":
+        from services.otel_setup import setup_otel_tracing
+        setup_otel_tracing()
+        project = load_env_value("GOOGLE_CLOUD_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+        client = genai.Client(vertexai=True, project=project, location="global")
+    else:
+        api_key = load_env_value("GEMINI_API_KEY")
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is required")
+        client = genai.Client(api_key=api_key)
+
+    # Convert OpenAI-style messages to types.Content objects
+    raw_contents = _messages_to_contents(messages)
+    if not raw_contents:
+        raise ValueError("At least one message with text content is required")
+    contents = [
+        types.Content(role=c["role"], parts=[types.Part(text=p["text"]) for p in c["parts"]])
+        for c in raw_contents
+    ]
+
+    # Build response schema kwargs (applied only after tools are removed)
+    response_schema_kwargs: dict = {}
+    if response_format is not None:
+        fmt_type = response_format.get("type")
+        if fmt_type in ("json_object", "json_schema"):
+            response_schema_kwargs["response_mime_type"] = "application/json"
+        if fmt_type == "json_schema":
+            schema = response_format.get("json_schema", {}).get("schema")
+            if schema:
+                response_schema_kwargs["response_schema"] = schema
+
+    # Build config with tools (no response schema — conflicts with tool calling)
+    config_kwargs: dict = {
+        "tools": [types.Tool(function_declarations=tool_declarations)],
+        "tool_config": types.ToolConfig(
+            function_calling_config=types.FunctionCallingConfig(mode="AUTO"),
+        ),
+        "thinking_config": types.ThinkingConfig(
+            thinking_level=types.ThinkingLevel.LOW,
+        ),
+    }
+
+    tool_calls_log: List[dict] = []
+    tool_call_count = 0
+    max_turns = max_tool_calls + 2
+
+    t0 = time.perf_counter()
+    ttft_ms: Optional[float] = None
+
+    for turn in range(max_turns):
+        response = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
+        if ttft_ms is None:
+            ttft_ms = (time.perf_counter() - t0) * 1000
+
+        candidate = response.candidates[0] if response.candidates else None
+        if not candidate or not candidate.content or not candidate.content.parts:
+            raise ValueError("LLM returned empty response during tool-calling loop")
+
+        function_call_part = None
+        text_part = None
+        for part in candidate.content.parts:
+            if getattr(part, "function_call", None):
+                function_call_part = part
+            if getattr(part, "text", None):
+                text_part = part
+
+        if function_call_part:
+            fc = function_call_part.function_call
+            fc_args = dict(fc.args) if fc.args else {}
+
+            info(f"Tool call: {fc.name}({', '.join(f'{k}=\"{v}\"' for k, v in fc_args.items())})")
+
+            # Generic dispatch — handler decides what to do based on tool name
+            tool_response = tool_handler(fc.name, fc_args)
+            tool_call_count += 1
+
+            tool_calls_log.append({
+                "name": fc.name,
+                "args": fc_args,
+                "response": tool_response,
+            })
+
+            # Append function call + response to contents
+            contents.append(candidate.content)
+            contents.append(types.Content(
+                role="user",
+                parts=[types.Part(function_response=types.FunctionResponse(
+                    name=fc.name, response={"result": tool_response},
+                ))],
+            ))
+
+            # After max tool calls, remove tools and force JSON
+            if tool_call_count >= max_tool_calls:
+                config_kwargs.pop("tools", None)
+                config_kwargs.pop("tool_config", None)
+                config_kwargs.update(response_schema_kwargs)
+            continue
+
+        # Text response — done
+        if text_part:
+            e2e_ms = (time.perf_counter() - t0) * 1000
+            return {
+                "content": text_part.text,
+                "ttft_ms": ttft_ms or e2e_ms,
+                "e2e_ms": e2e_ms,
+                "tool_calls": tool_calls_log,
+            }
+
+        raise ValueError("Gemini response contained neither function call nor text")
+
+    e2e_ms = (time.perf_counter() - t0) * 1000
+    raise ValueError(f"Multi-tool loop exhausted {max_turns} turns without text response")
+
+
 # ---------------------------------------------------------------------------
 # Langfuse integration
 # ---------------------------------------------------------------------------
@@ -1069,6 +1354,7 @@ def run_experiment(
     model_label: str,
     phase_checkpoints: Optional[Dict[str, List[str]]] = None,
     provider_lookup: Optional[Callable[[str], Optional[str]]] = None,
+    valid_competitor_ids: Optional[List[str]] = None,
 ) -> List[dict]:
     """Run state patcher experiment over utterance indices.
 
@@ -1113,6 +1399,10 @@ def run_experiment(
         }
         if campaign_context:
             variables["campaign_context"] = campaign_context
+        if valid_competitor_ids:
+            variables["competitor_list"] = ", ".join(valid_competitor_ids)
+        else:
+            variables["competitor_list"] = "(ingen)"
 
         try:
             messages, _ = compile_prompt(langfuse_client, prompt_name, variables)
@@ -1136,7 +1426,7 @@ def run_experiment(
 
             # Parse and apply patches
             patches = parse_patch_response(raw_response)
-            state = apply_patches(state, patches, phase_checkpoints=phase_checkpoints, provider_lookup=provider_lookup)
+            state = apply_patches(state, patches, phase_checkpoints=phase_checkpoints, provider_lookup=provider_lookup, valid_competitor_ids=valid_competitor_ids)
 
         except json.JSONDecodeError as exc:
             error(f"Failed to parse patch response: {exc}")
@@ -1279,33 +1569,88 @@ def main() -> None:
     output_dir = base_dir / "state_experiments"
     speaker_map = load_speaker_map(base_dir)
 
-    # Provider knowledge — load competitor IDs from Supabase for set_provider_knowledge
+    # Provider knowledge — load competitor IDs for set_provider_knowledge
     competitor_ids: List[str] = []
     provider_lookup: Optional[Callable[[str], Optional[str]]] = None
-    campaign_id_input = prompt_string(
-        "Supabase campaign_id (for competitor lookup, or blank to skip)",
-        default="",
+
+    competitor_source = prompt_choice(
+        "Competitor data source?",
+        [
+            "Production Supabase (env vars)",
+            "Local Supabase (http://127.0.0.1:54321)",
+            "Local JSON file",
+            "Skip (no competitors)",
+        ],
     )
-    if campaign_id_input:
-        try:
-            from services.supabase_client import SupabaseService
-            supabase_url = load_env_value("SUPABASE_URL")
-            supabase_key = load_env_value("SUPABASE_SERVICE_ROLE_KEY")
-            if supabase_url and supabase_key:
-                sb = SupabaseService(supabase_url, supabase_key)
+
+    if competitor_source.startswith("Production"):
+        campaign_id_input = prompt_string("Supabase campaign_id", default="")
+        if campaign_id_input:
+            try:
+                from services.supabase_client import SupabaseService
+                supabase_url = load_env_value("SUPABASE_URL")
+                supabase_key = load_env_value("SUPABASE_SERVICE_ROLE_KEY")
+                if supabase_url and supabase_key:
+                    sb = SupabaseService(supabase_url, supabase_key)
+                    competitors_raw = sb.get_campaign_competitor_ids(campaign_id_input)
+                    competitor_ids = [c["competitor_id"] for c in competitors_raw]
+                    if competitor_ids:
+                        success(f"Loaded {len(competitor_ids)} competitor IDs: {competitor_ids}")
+                        def _lookup_provider(provider_name: str) -> Optional[str]:
+                            return sb.get_competitor_description(campaign_id_input, provider_name)
+                        provider_lookup = _lookup_provider
+                    else:
+                        warn("No competitors found for this campaign in Supabase")
+                else:
+                    warn("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY")
+            except Exception as exc:
+                warn(f"Failed to load competitors from Supabase: {exc}")
+
+    elif competitor_source.startswith("Local Supabase"):
+        campaign_id_input = prompt_string("Supabase campaign_id", default="")
+        if campaign_id_input:
+            try:
+                from services.supabase_client import SupabaseService
+                sb_url = "http://127.0.0.1:54321"
+                sb_key = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU"
+                sb = SupabaseService(sb_url, sb_key)
                 competitors_raw = sb.get_campaign_competitor_ids(campaign_id_input)
                 competitor_ids = [c["competitor_id"] for c in competitors_raw]
                 if competitor_ids:
-                    success(f"Loaded {len(competitor_ids)} competitor IDs: {competitor_ids}")
+                    success(f"Loaded {len(competitor_ids)} competitor IDs from local Supabase: {competitor_ids}")
                     def _lookup_provider(provider_name: str) -> Optional[str]:
                         return sb.get_competitor_description(campaign_id_input, provider_name)
                     provider_lookup = _lookup_provider
                 else:
-                    warn("No competitors found for this campaign in Supabase")
-            else:
-                warn("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY — skipping competitor loading")
-        except Exception as exc:
-            warn(f"Failed to load competitors from Supabase: {exc}")
+                    warn("No competitors found in local Supabase")
+            except Exception as exc:
+                warn(f"Failed to load competitors from local Supabase: {exc}")
+
+    elif competitor_source.startswith("Local JSON"):
+        default_json = str(base_dir / "competitor_researcher_output.json")
+        json_path = Path(prompt_string("Path to competitor JSON file", default=default_json))
+        if json_path.exists():
+            try:
+                with json_path.open("r", encoding="utf-8") as f:
+                    competitors_data = json.load(f)
+                if isinstance(competitors_data, list):
+                    from services.competitor_fetcher import render_competitor_description
+                    competitor_ids = [c.get("competitor_id", c["name"]) for c in competitors_data]
+                    # Build lookup dict: competitor_id -> rendered description
+                    _lookup_dict: Dict[str, str] = {}
+                    for comp in competitors_data:
+                        cid = comp.get("competitor_id", comp["name"])
+                        _lookup_dict[cid] = render_competitor_description(comp)
+                    def _lookup_provider(provider_name: str) -> Optional[str]:
+                        return _lookup_dict.get(provider_name)
+                    provider_lookup = _lookup_provider
+                    success(f"Loaded {len(competitor_ids)} competitors from JSON: {competitor_ids}")
+                else:
+                    warn("Expected a JSON array of competitor objects")
+            except Exception as exc:
+                warn(f"Failed to load competitors from JSON: {exc}")
+        else:
+            warn(f"File not found: {json_path}")
 
     # Patch schema with real competitor enum (or remove op if no competitors)
     json_schema = patch_schema_competitor_enum(json_schema, competitor_ids)
@@ -1392,6 +1737,7 @@ def main() -> None:
             model_label=model_label,
             phase_checkpoints=phase_checkpoints,
             provider_lookup=provider_lookup,
+            valid_competitor_ids=competitor_ids,
         )
 
     elif mode_choice == "2":
@@ -1454,6 +1800,7 @@ def main() -> None:
             model_label=model_label,
             phase_checkpoints=phase_checkpoints,
             provider_lookup=provider_lookup,
+            valid_competitor_ids=competitor_ids,
         )
 
     else:
@@ -1524,8 +1871,7 @@ def main() -> None:
                 run_name=run_name,
                 model_label=model_label,
                 phase_checkpoints=phase_checkpoints,
-                competitor_tool_service=competitor_tool_service,
-                competitor_prompt_name=competitor_prompt_name,
+                provider_lookup=provider_lookup,
             )
 
     # Flush Langfuse to ensure all traces are sent
