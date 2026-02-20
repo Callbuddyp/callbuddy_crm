@@ -1584,15 +1584,24 @@ def run_assist_experiment() -> None:
             info("Aborted.")
             sys.exit(0)
 
-        all_results: List[Dict[str, Any]] = []
-        for sf_idx, state_path in enumerate(state_files):
+        # Ask for parallelism
+        default_workers = min(len(state_files), 5)
+        workers_raw = prompt_string(
+            f"Parallel workers (1–{len(state_files)})",
+            default=str(default_workers),
+        )
+        max_workers = _parse_max_workers(workers_raw, default_workers)
+        if max_workers > 1:
+            info(f"Running {len(state_files)} conversations with {max_workers} parallel workers")
+        else:
+            info(f"Running {len(state_files)} conversations sequentially")
+
+        def _run_one(state_path: Path) -> Dict[str, Any]:
             state_data = load_state_file(state_path)
             audio_ref = state_data.get("conversation", "unknown")
             audio_stem = audio_ref.rsplit(".", 1)[0] if "." in audio_ref else audio_ref
-
             run_name = f"{model_slug}_{prompt_name}_v{prompt_version}_{audio_stem}_{timestamp}"
-
-            header(f"Conversation {sf_idx + 1}/{len(state_files)}: {state_path.name}")
+            header(f"Conversation: {state_path.name}")
             result = run_single_assist(
                 langfuse_client=langfuse_client,
                 prompt_name=prompt_name,
@@ -1605,8 +1614,19 @@ def run_assist_experiment() -> None:
                 run_name=run_name,
             )
             result["state_file"] = state_path.name
-            all_results.append(result)
-            _print_assist_summary(result)
+            return result
+
+        all_results: List[Dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_run_one, sf): sf for sf in state_files}
+            for future in as_completed(futures):
+                try:
+                    result = future.result()
+                    all_results.append(result)
+                    _print_assist_summary(result)
+                except Exception as exc:
+                    sf = futures[future]
+                    error(f"Conversation {sf.name} failed: {exc}")
 
         # Aggregate summary
         header("All Experiments Complete")
