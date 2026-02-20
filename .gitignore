@@ -12,3 +12,6 @@ __pycache__/
 
 # Worktrees
 .worktrees/
+
+# CLI config persistence (per-user, not committed)
+scripts/.cli_configs/
