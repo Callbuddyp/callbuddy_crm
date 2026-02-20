@@ -211,7 +211,8 @@ AVAILABLE_MODELS = {
     "4": {"provider": "gemini", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Low Thinking)", "client_kwargs": {"thinking_level": "low"}},
     "5": {"provider": "fireworks", "model": "accounts/fireworks/models/kimi-k2-thinking", "label": "Kimi K2 Thinking (Fireworks)", "client_kwargs": {"max_tokens": 32768}},
     "6": {"provider": "fireworks", "model": "accounts/fireworks/models/kimi-k2-instruct-0905", "label": "Kimi K2 Instruct (Fireworks)"},
-    "7": {"provider": "gemini-lite", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Budget 1024 Thinking)"},
+    "7": {"provider": "gemini-low", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Low Thinking)"},
+    "10": {"provider": "gemini-medium", "model": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Medium Thinking)"},
     "8": {"provider": "fireworks-lite", "model": "accounts/fireworks/models/kimi-k2-thinking", "label": "Kimi K2 Thinking (Fireworks, Budget 1024)"},
     "9": {"provider": "fireworks", "model": "accounts/fireworks/models/glm-4p7-flash", "label": "GLM-4p7 Flash (Fireworks)"},
 }
@@ -508,13 +509,17 @@ def build_assist_template_variables(
     utterances: List[Utterance],
     current_utt_idx: int,
     state: dict,
-    previous_suggestions: List[str],
+    previous_suggestions: List[Tuple[str, Optional[str]]],
     labels: Dict[int, str],
 ) -> Dict[str, str]:
-    """Build the template variables dict for the assist prompt."""
+    """Build the template variables dict for the assist prompt.
+
+    previous_suggestions is a list of (tag, label) tuples.
+    Formatted as grouped-by-tag with counts for compact dedup signal.
+    """
     transcript = build_transcript_window(utterances, current_utt_idx, labels)
     state_str = json.dumps(state, ensure_ascii=False, indent=2)
-    suggestions_str = "\n---\n".join(previous_suggestions) if previous_suggestions else "(none)"
+    suggestions_str = format_previous_suggestions(previous_suggestions)
     return {
         "new_transcript": transcript,
         "transcript": transcript,
@@ -523,29 +528,74 @@ def build_assist_template_variables(
     }
 
 
-def parse_assist_response(raw: str) -> Tuple[str, Optional[str], str]:
+def format_previous_suggestions(suggestions: List[Tuple[str, Optional[str]]], last_n: int = 3) -> str:
+    """Format previous suggestions as the last N tag|label pairs.
+
+    Only shows the most recent suggestions to avoid priming the model
+    with a long list of labels that anchors it toward similar content.
+
+    Input: list of (tag, label) tuples (chronological order).
+    Output: last N entries as tag|label, e.g.:
+        objection|Kort tidshorisont
+        price|CUB-rabat
+        close|Kunden er klar
+    """
+    if not suggestions:
+        return ""
+    recent = suggestions[-last_n:]
+    lines = []
+    for tag, label in recent:
+        tag_key = tag or "unknown"
+        label_str = label or "(ingen label)"
+        lines.append(f"{tag_key}|{label_str}")
+    return "\n".join(lines)
+
+
+def parse_assist_response(raw: str) -> Tuple[str, Optional[str], Optional[str], str, str]:
     """Parse an assist prompt response.
 
-    Returns (decision, tag, body):
+    Returns (decision, tag, label, body, reasoning):
     - decision: "show" or "skip"
     - tag: the tag string (e.g. "objection") if show, else None
+    - label: the label string (e.g. "Brændt før") if show, else None
     - body: the response text after the first line (empty string for skip)
+    - reasoning: content of <reasoning> block if present, else empty string
+
+    Supports three output formats:
+    1. <reasoning>...</reasoning><output>signal\nbody</output>  — new structured format
+    2. <think>...</think>signal\nbody                           — DeepSeek-style thinking
+    3. signal\nbody                                             — plain format
     """
-    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+    # Extract reasoning block if present
+    reasoning = ""
+    reasoning_match = re.search(r"<reasoning>(.*?)</reasoning>", raw, flags=re.DOTALL)
+    if reasoning_match:
+        reasoning = reasoning_match.group(1).strip()
+
+    # If <output> block present, parse signal+body from its contents
+    output_match = re.search(r"<output>(.*?)</output>", raw, flags=re.DOTALL)
+    if output_match:
+        text = output_match.group(1).strip()
+    else:
+        # Fallback: strip <think> tags and use full response
+        text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+
     lines = text.split("\n", 1)
-    first_line = lines[0].strip().lower()
+    first_line = lines[0].strip()
 
-    if first_line == "skip":
-        return "skip", None, ""
+    if first_line.lower() == "skip":
+        return "skip", None, None, "", reasoning
 
-    match = re.match(r"show\|(\w+)", first_line)
+    # Match show|tag or show|tag|label
+    match = re.match(r"show\|(\w+)(?:\|(.+))?", first_line, re.IGNORECASE)
     if match:
-        tag = match.group(1)
+        tag = match.group(1).lower()
+        label = match.group(2).strip() if match.group(2) else None
         body = lines[1].strip() if len(lines) > 1 else ""
-        return "show", tag, body
+        return "show", tag, label, body, reasoning
 
-    warn(f"Unexpected first line format: '{lines[0].strip()[:60]}' — treating as show|unknown")
-    return "show", "unknown", text
+    warn(f"Badly formatted response — no show/skip on first line: '{first_line[:60]}' — falling back to skip")
+    return "skip", None, None, "", reasoning
 
 
 def discover_state_files(search_dir: Path) -> List[Path]:
@@ -567,52 +617,223 @@ def infer_campaign_dir(state_path: Path) -> Path:
     )
 
 
-def fmt_assist_state_summary(state: dict) -> str:
-    """Format a compact state summary for the assist log."""
-    parts = [f"  phase: {state.get('phase', '?')}"]
+def _is_v15_state(state: dict) -> bool:
+    """Detect v15 state structure (has 'phases' list and 'current_phase')."""
+    return isinstance(state.get("phases"), list) and "current_phase" in state
 
-    cp = state.get("customer_profile")
-    if cp:
-        disc = cp.get("disc_primary", "?")
-        note = cp.get("approach_note", "")
-        note_preview = (note[:60] + "...") if len(note) > 60 else note
-        parts.append(f"  customer_profile: {{disc_primary: \"{disc}\", approach_note: \"{note_preview}\"}}")
+
+def _fmt_state_v15(state: dict) -> str:
+    """Format v15 state (phases, current_phase, customer_identity, approach_note)."""
+    parts: List[str] = []
+
+    # Current phase
+    parts.append(f"  current_phase: {state.get('current_phase', '?')}")
+
+    # Phases (with notes)
+    phases = state.get("phases", [])
+    if phases:
+        parts.append(f"  phases:")
+        for p in phases:
+            phase_name = p.get("phase", "?")
+            notes = p.get("notes", [])
+            if notes:
+                # notes can be strings or {key, value} dicts
+                note_strs = []
+                for n in notes:
+                    if isinstance(n, dict):
+                        note_strs.append(f"{n.get('key', '?')}: {n.get('value', '?')}")
+                    else:
+                        note_strs.append(str(n))
+                parts.append(f"    - {phase_name} ({len(notes)} notes)")
+                for ns in note_strs:
+                    preview = (ns[:70] + "...") if len(ns) > 70 else ns
+                    parts.append(f"        {preview}")
+            else:
+                parts.append(f"    - {phase_name} (0 notes)")
     else:
-        parts.append("  customer_profile: null")
+        parts.append(f"  phases: []")
 
+    # Customer identity
+    ci = state.get("customer_identity")
+    if ci:
+        disc = f"{ci.get('disc_primary', '?')}/{ci.get('disc_secondary', '?')}"
+        parts.append(f"  customer_identity:")
+        parts.append(f"    disc: {disc}")
+        style = ci.get("communication_style", "")
+        if style:
+            preview = (style[:70] + "...") if len(style) > 70 else style
+            parts.append(f"    communication_style: {preview}")
+        rstyle = ci.get("resistance_style", "")
+        if rstyle:
+            preview = (rstyle[:70] + "...") if len(rstyle) > 70 else rstyle
+            parts.append(f"    resistance_style: {preview}")
+    else:
+        parts.append("  customer_identity: null")
+
+    # Approach note
+    approach = state.get("approach_note")
+    if approach:
+        preview = (approach[:80] + "...") if len(approach) > 80 else approach
+        parts.append(f"  approach_note: {preview}")
+    else:
+        parts.append("  approach_note: null")
+
+    # Objections
     objs = state.get("objections", [])
     if objs:
-        obj_strs = [f"{{id: \"{o.get('id', '?')}\", status: \"{o.get('status', '?')}\"}}" for o in objs]
-        parts.append(f"  objections: [{', '.join(obj_strs)}]")
+        parts.append(f"  objections:")
+        for o in objs:
+            status = o.get("status", "?")
+            concern = o.get("concern", "")
+            concern_preview = f" — {concern[:50]}..." if len(concern) > 50 else (f" — {concern}" if concern else "")
+            parts.append(f"    - {o.get('id', '?')} [{o.get('type', '?')}, {status}]{concern_preview}")
     else:
         parts.append("  objections: []")
 
-    pains = state.get("pain_points", [])
-    if pains:
-        pain_strs = [f"{{id: \"{p.get('id', '?')}\", severity: \"{p.get('severity', '?')}\"}}" for p in pains]
-        parts.append(f"  pain_points: [{', '.join(pain_strs)}]")
+    # Provider knowledge
+    pk = state.get("provider_knowledge")
+    if pk:
+        parts.append(f"  provider_knowledge: {pk.get('provider_name', '?')}")
     else:
-        parts.append("  pain_points: []")
-
-    vp_count = len(state.get("value_props_delivered", []))
-    parts.append(f"  value_props_delivered: {vp_count}")
-
-    commit_count = len(state.get("commitments", []))
-    parts.append(f"  commitments: {commit_count}")
+        parts.append("  provider_knowledge: null")
 
     return "\n".join(parts)
 
 
-def fmt_assist_suggestions_list(suggestions: List[Tuple[str, str]]) -> str:
-    """Format the running previous_suggestions list. Each entry is (tag, body_preview)."""
+def _fmt_state_legacy(state: dict) -> str:
+    """Format legacy state (v9-v14: phase, customer_profile, current_phase_notes, etc.)."""
+    parts: List[str] = []
+
+    parts.append(f"  phase: {state.get('phase', '?')}")
+
+    # Current phase notes
+    notes = state.get("current_phase_notes", [])
+    if notes:
+        parts.append(f"  current_phase_notes:")
+        for n in notes:
+            parts.append(f"    - {n}")
+    else:
+        parts.append(f"  current_phase_notes: []")
+
+    # Phase history
+    history = state.get("phase_history", [])
+    if history:
+        parts.append(f"  phase_history:")
+        for h in history:
+            summary = h.get("summary", "")
+            summary_preview = f" — {summary[:60]}..." if len(summary) > 60 else (f" — {summary}" if summary else "")
+            note_count = len(h.get("notes", []))
+            parts.append(f"    - {h.get('phase', '?')} ({note_count} notes{summary_preview})")
+    else:
+        parts.append(f"  phase_history: []")
+
+    # Customer profile
+    cp = state.get("customer_profile")
+    if cp:
+        disc = f"{cp.get('disc_primary', '?')}/{cp.get('disc_secondary', '?')}"
+        parts.append(f"  customer_profile:")
+        parts.append(f"    disc: {disc}")
+        style = cp.get("communication_style", "")
+        if style:
+            preview = (style[:70] + "...") if len(style) > 70 else style
+            parts.append(f"    communication_style: {preview}")
+        driver = cp.get("decision_driver", "")
+        if driver:
+            preview = (driver[:70] + "...") if len(driver) > 70 else driver
+            parts.append(f"    decision_driver: {preview}")
+        note = cp.get("approach_note", "")
+        if note:
+            preview = (note[:70] + "...") if len(note) > 70 else note
+            parts.append(f"    approach_note: {preview}")
+    else:
+        parts.append("  customer_profile: null")
+
+    # Customer facts
+    facts = state.get("customer_facts", [])
+    if facts:
+        fact_strs = [f"{f.get('key', '?')}: {f.get('value', '?')}" for f in facts]
+        parts.append(f"  customer_facts: [{', '.join(fact_strs)}]")
+    else:
+        parts.append("  customer_facts: []")
+
+    # Objections
+    objs = state.get("objections", [])
+    if objs:
+        parts.append(f"  objections:")
+        for o in objs:
+            strength = o.get("strength", o.get("status", "?"))
+            concern = o.get("concern", "")
+            concern_preview = f" — {concern[:50]}..." if len(concern) > 50 else (f" — {concern}" if concern else "")
+            parts.append(f"    - {o.get('id', '?')} [{o.get('type', '?')}, {strength}]{concern_preview}")
+    else:
+        parts.append("  objections: []")
+
+    # Pain points
+    pains = state.get("pain_points", [])
+    if pains:
+        parts.append(f"  pain_points:")
+        for p in pains:
+            desc = p.get("description", "")
+            desc_preview = f" — {desc[:50]}..." if len(desc) > 50 else (f" — {desc}" if desc else "")
+            parts.append(f"    - {p.get('id', '?')} [{p.get('severity', '?')}]{desc_preview}")
+    else:
+        parts.append("  pain_points: []")
+
+    # Value props delivered
+    vps = state.get("value_props_delivered", [])
+    if vps:
+        vp_strs = [f"{v.get('id', '?')} ({v.get('customer_reaction', '?')})" for v in vps]
+        parts.append(f"  value_props_delivered: [{', '.join(vp_strs)}]")
+    else:
+        parts.append("  value_props_delivered: []")
+
+    # Commitments
+    commits = state.get("commitments", [])
+    if commits:
+        commit_strs = [f"{c.get('statement', '?')[:40]} [{c.get('strength', '?')}]" for c in commits]
+        parts.append(f"  commitments: [{', '.join(commit_strs)}]")
+    else:
+        parts.append("  commitments: []")
+
+    # Provider knowledge
+    pk = state.get("provider_knowledge")
+    if pk:
+        parts.append(f"  provider_knowledge: {pk.get('name', pk.get('provider_name', '?'))}")
+    else:
+        parts.append("  provider_knowledge: null")
+
+    return "\n".join(parts)
+
+
+def fmt_assist_state_summary(state: dict) -> str:
+    """Format a compact state summary for the assist log. Supports v15 and legacy formats."""
+    if _is_v15_state(state):
+        return _fmt_state_v15(state)
+    return _fmt_state_legacy(state)
+
+
+def fmt_assist_suggestions_list(suggestions: List[Tuple[str, Optional[str], str]]) -> str:
+    """Format the running previous_suggestions list grouped by tag.
+
+    Each entry is (tag, label, body_preview). Shows grouped format matching
+    what the model sees via format_previous_suggestions.
+    """
     if not suggestions:
         return "(none)"
+    # Group by tag (preserving first-appearance order)
+    from collections import OrderedDict
+    grouped: OrderedDict[str, List[Tuple[Optional[str], str]]] = OrderedDict()
+    for tag, label, body in suggestions:
+        if tag not in grouped:
+            grouped[tag] = []
+        grouped[tag].append((label, body))
     lines = []
-    for i, (tag, body) in enumerate(suggestions):
-        preview = body.replace("\n", " ")[:80]
-        if len(body) > 80:
-            preview += "..."
-        lines.append(f"{i + 1}. [{tag}] {preview}")
+    total = len(suggestions)
+    lines.append(f"Total: {total}")
+    for tag_key, entries in grouped.items():
+        count = len(entries)
+        label_strs = [lbl for lbl, _ in entries if lbl]
+        lines.append(f"  {tag_key} ({count}): {', '.join(label_strs)}")
     return "\n".join(lines)
 
 
@@ -639,6 +860,41 @@ def fmt_assist_file_header(
     )
 
 
+def _indent_transcript_txt(transcript: str) -> str:
+    """Re-indent transcript so text lines are indented under speaker labels.
+
+    Input format (from format_utterances):
+        Sælger:\n\nText here\n\nKunden:\n\nText here
+    Output format (state patcher style):
+        Sælger:\n  Text here\n\nKunden:\n  Text here
+    """
+    lines = transcript.split("\n")
+    result: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            # Keep blank lines between speaker blocks but skip double-blanks
+            if result and result[-1] != "":
+                result.append("")
+            continue
+        if stripped.endswith(":") and len(stripped) < 30:
+            # Speaker label
+            result.append(stripped)
+        else:
+            # Text content — indent under speaker
+            result.append(f"  {stripped}")
+    return "\n".join(result)
+
+
+def _box(title: str, content_lines: List[str]) -> str:
+    """Format content with box-drawing characters, matching state patcher style."""
+    lines = [f"    \u256d\u2500 {title}"]
+    for line in content_lines:
+        lines.append(f"    \u2502  {line}")
+    lines.append("    \u2570\u2500")
+    return "\n".join(lines)
+
+
 def fmt_assist_step_block(
     step_num: int,
     total_steps: int,
@@ -651,28 +907,42 @@ def fmt_assist_step_block(
     state_summary: str,
     decision: str,
     tag: Optional[str],
+    label: Optional[str],
     body: str,
     suggestions_display: str,
 ) -> str:
-    decision_line = f"show|{tag}" if decision == "show" else "skip"
-    output_section = ""
+    label_part = f"|{label}" if label else ""
+    decision_line = f"show|{tag}{label_part}" if decision == "show" else "skip"
+
+    # Format transcript with indentation
+    indented_transcript = _indent_transcript_txt(transcript)
+
+    # Build state box
+    state_lines = state_summary.strip().split("\n")
+    state_box = _box(f"State (phase: {phase})", [l.strip() for l in state_lines])
+
+    # Build decision box
+    decision_content = [decision_line]
     if decision == "show" and body:
-        output_section = f"\n\u2500\u2500 Output \u2500\u2500\n{body}\n"
+        for line in body.split("\n"):
+            decision_content.append(f"  {line}")
+    decision_box = _box("Decision", decision_content)
+
+    # Build suggestions box
+    if suggestions_display and suggestions_display != "(none)":
+        sugg_count = len(suggestions_display.splitlines())
+        sugg_lines = suggestions_display.strip().split("\n")
+        suggestions_box = _box(f"Previous Suggestions ({sugg_count})", sugg_lines)
+    else:
+        suggestions_box = _box("Previous Suggestions (0)", ["(none)"])
 
     return (
-        f"\n{_THIN_RULE}\n"
-        f"[Step {step_num}/{total_steps} \u00b7 Utterance {prev_utt_idx}\u2192{curr_utt_idx}"
-        f" \u00b7 Phase: {phase} \u00b7 {ttft_ms:.0f}ms TTFT \u00b7 {e2e_ms:.0f}ms E2E]\n\n"
-        f"\u2500\u2500 Transcript (last {ASSIST_TRANSCRIPT_WINDOW} utterances) \u2500\u2500\n"
-        f"{transcript}\n\n"
-        f"\u2500\u2500 State (from prev step) \u2500\u2500\n"
-        f"{state_summary}\n\n"
-        f"\u2500\u2500 Decision \u2500\u2500\n"
-        f"{decision_line}\n"
-        f"{output_section}\n"
-        f"\u2500\u2500 Previous Suggestions ({len(suggestions_display.splitlines()) if suggestions_display != '(none)' else 0} total) \u2500\u2500\n"
-        f"{suggestions_display}\n"
-        f"{_THIN_RULE}\n"
+        f"\n\n[Step {step_num}/{total_steps} \u00b7 Utterances {prev_utt_idx}\u2013{curr_utt_idx}"
+        f" \u00b7 {ttft_ms:.0f}ms TTFT \u00b7 {e2e_ms:.0f}ms E2E]\n\n"
+        f"{indented_transcript}\n\n"
+        f"{state_box}\n\n"
+        f"{decision_box}\n\n"
+        f"{suggestions_box}\n"
     )
 
 
@@ -988,8 +1258,183 @@ def run_dataset_experiment() -> None:
 # Assist experiment mode
 # ---------------------------------------------------------------------------
 
+def run_single_assist(
+    langfuse_client,
+    prompt_name: str,
+    prompt_version: int,
+    llm_provider: str,
+    llm_model: str,
+    llm_client_kwargs: Dict[str, Any],
+    model_label: str,
+    state_path: Path,
+    run_name: str,
+) -> Dict[str, Any]:
+    """Run a single assist experiment against one state file.
+
+    Returns a summary dict with keys: steps, shown, skipped, failed, avg_ttft, avg_e2e, tag_counts, local_path.
+    """
+    # Load state data
+    state_data = load_state_file(state_path)
+    audio_ref = state_data.get("conversation", "unknown")
+    audio_stem = audio_ref.rsplit(".", 1)[0] if "." in audio_ref else audio_ref
+    initial_state = state_data.get("initial_state", {})
+    steps = state_data.get("steps", [])
+    if not steps:
+        error(f"State file {state_path.name} has no steps, skipping.")
+        return {"steps": 0, "shown": 0, "skipped": 0, "failed": 0, "avg_ttft": 0, "avg_e2e": 0, "tag_counts": {}, "local_path": None}
+
+    # Load conversation
+    campaign_dir = infer_campaign_dir(state_path)
+    conversation = load_conversation(campaign_dir, audio_stem)
+    utterances = conversation.utterances
+
+    # Speaker labels
+    speaker_map = load_speaker_map(campaign_dir)
+    labels = speaker_label_map(audio_stem, speaker_map)
+
+    info(f"Conversation: {audio_ref} ({len(utterances)} utterances, {len(steps)} steps)")
+
+    # Open local file
+    experiments_dir = _PROJECT_ROOT / "experiments" / prompt_name
+    experiments_dir.mkdir(parents=True, exist_ok=True)
+    local_path = experiments_dir / f"{run_name}.txt"
+    local_file = open(local_path, "w", encoding="utf-8")
+    local_file.write(fmt_assist_file_header(
+        prompt_name=prompt_name,
+        prompt_version=prompt_version,
+        model_label=f"{model_label} ({llm_model})",
+        conversation=audio_ref,
+        state_source=state_path.name,
+        num_steps=len(steps),
+        run_name=run_name,
+    ))
+    local_file.flush()
+    success(f"Saving results to {local_path}")
+
+    # Run experiment loop
+    previous_suggestions: List[Tuple[str, Optional[str]]] = []
+    suggestions_display: List[Tuple[str, Optional[str], str]] = []
+    total_ttft_ms = 0.0
+    total_e2e_ms = 0.0
+    completed = 0
+    failed = 0
+    shown = 0
+    skipped = 0
+    tag_counts: Dict[str, int] = {}
+
+    for step_idx, step in enumerate(steps):
+        curr_utt_idx = step["utterance_index"]
+        if step_idx == 0:
+            state = initial_state
+        else:
+            state = steps[step_idx - 1]["accumulated_state"]
+
+        prev_utt_idx = steps[step_idx - 1]["utterance_index"] if step_idx > 0 else 0
+        phase = state.get("current_phase") or state.get("phase") or "?"
+
+        info(f"Step {step_idx + 1}/{len(steps)} · Utterance {prev_utt_idx}→{curr_utt_idx} · Phase: {phase}")
+
+        variables = build_assist_template_variables(
+            utterances=utterances,
+            current_utt_idx=curr_utt_idx,
+            state=state,
+            previous_suggestions=previous_suggestions,
+            labels=labels,
+        )
+
+        # Debug: verify all template variables are populated
+        for vn in ("new_transcript", "state", "previous_suggestions"):
+            val = variables.get(vn, "")
+            preview = val.replace("\n", " ")[:80]
+            suffix = "..." if len(val) > 80 else ""
+            print(f"  {C.DIM}[debug] {{{{{vn}}}}} ({len(val)} chars): {preview}{suffix}{C.RESET}")
+
+        transcript_display = variables["new_transcript"]
+        state_summary = fmt_assist_state_summary(state)
+
+        try:
+            messages, _ = compile_prompt(langfuse_client, prompt_name, variables)
+        except Exception as exc:
+            error(f"  Failed to compile prompt: {exc}")
+            failed += 1
+            continue
+
+        try:
+            result = call_llm(
+                messages,
+                provider=llm_provider,
+                model=llm_model,
+                client_kwargs=llm_client_kwargs,
+            )
+            content = result["content"]
+            ttft_ms = result["ttft_ms"]
+            e2e_ms = result["e2e_ms"]
+            total_ttft_ms += ttft_ms
+            total_e2e_ms += e2e_ms
+            completed += 1
+        except Exception as exc:
+            error(f"  LLM call failed: {exc}")
+            failed += 1
+            continue
+
+        decision, tag, label, body = parse_assist_response(content)
+
+        if decision == "show":
+            shown += 1
+            if tag:
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+            previous_suggestions.append((tag, label))
+            label_display = f"|{label}" if label else ""
+            suggestions_display.append((tag or "unknown", label, body))
+            print(f"  {C.GREEN}show|{tag}{label_display}{C.RESET} · {C.DIM}{body[:80]}{'...' if len(body) > 80 else ''}{C.RESET}")
+        else:
+            skipped += 1
+            print(f"  {C.DIM}skip{C.RESET}")
+
+        print(f"  {C.DIM}TTFT: {ttft_ms:.0f}ms | E2E: {e2e_ms:.0f}ms{C.RESET}")
+
+        local_file.write(fmt_assist_step_block(
+            step_num=step_idx + 1,
+            total_steps=len(steps),
+            prev_utt_idx=prev_utt_idx,
+            curr_utt_idx=curr_utt_idx,
+            phase=phase,
+            ttft_ms=ttft_ms,
+            e2e_ms=e2e_ms,
+            transcript=transcript_display,
+            state_summary=state_summary,
+            decision=decision,
+            tag=tag,
+            label=label,
+            body=body,
+            suggestions_display=fmt_assist_suggestions_list(suggestions_display),
+        ))
+        local_file.flush()
+
+        time.sleep(0.5)
+
+    # Summary
+    avg_ttft = (total_ttft_ms / completed) if completed else 0.0
+    avg_e2e = (total_e2e_ms / completed) if completed else 0.0
+
+    local_file.write(fmt_assist_footer(
+        total_steps=len(steps),
+        shown=shown,
+        skipped=skipped,
+        avg_ttft=avg_ttft,
+        avg_e2e=avg_e2e,
+        tag_counts=tag_counts,
+    ))
+    local_file.close()
+
+    return {
+        "steps": len(steps), "shown": shown, "skipped": skipped, "failed": failed,
+        "avg_ttft": avg_ttft, "avg_e2e": avg_e2e, "tag_counts": tag_counts, "local_path": str(local_path),
+    }
+
+
 def run_assist_experiment() -> None:
-    """Run an assist experiment: walk through a conversation with pre-computed state."""
+    """Run an assist experiment: walk through conversation(s) with pre-computed state."""
     header("Assist Experiment")
 
     # 1. Init Langfuse
@@ -1037,199 +1482,154 @@ def run_assist_experiment() -> None:
     model_label = selected["label"]
     success(f"Model: {model_label}")
 
-    # 4. State file selection
+    # 4. Mode selection
     customer_data_dir = _PROJECT_ROOT / "customer_data"
     state_files = discover_state_files(customer_data_dir)
     if not state_files:
         error(f"No .state.json files found under {customer_data_dir}")
         sys.exit(1)
 
-    state_options = [str(f.relative_to(_PROJECT_ROOT)) for f in state_files]
-    state_idx = prompt_choice("Select state file", state_options)
-    state_path = state_files[state_idx]
-    success(f"State file: {state_path.name}")
+    mode_idx = prompt_choice("Select mode", [
+        "Single state file",
+        "All state files",
+    ])
 
-    # 5. Load state data
-    info("Loading state data...")
-    state_data = load_state_file(state_path)
-    audio_ref = state_data.get("conversation", "unknown")
-    audio_stem = audio_ref.rsplit(".", 1)[0] if "." in audio_ref else audio_ref
-    initial_state = state_data.get("initial_state", {})
-    steps = state_data.get("steps", [])
-    if not steps:
-        error("State file has no steps.")
-        sys.exit(1)
-    success(f"Loaded {len(steps)} steps for {audio_ref}")
-
-    # 6. Load conversation
-    campaign_dir = infer_campaign_dir(state_path)
-    info(f"Loading conversation from {campaign_dir.relative_to(_PROJECT_ROOT)}/processed_conversations/...")
-    conversation = load_conversation(campaign_dir, audio_stem)
-    utterances = conversation.utterances
-    success(f"Loaded {len(utterances)} utterances")
-
-    # 7. Load speaker map
-    speaker_map = load_speaker_map(campaign_dir)
-    labels = speaker_label_map(audio_stem, speaker_map)
-    info(f"Speaker labels: {labels}")
-
-    # 8. Run name
     model_slug = model_label.lower().replace(" ", "-").replace("(", "").replace(")", "")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    default_run = f"{model_slug}_{prompt_name}_v{prompt_version}_{timestamp}"
-    run_name = prompt_string("Run name", default=default_run)
 
-    # 9. Summary + confirm
-    header("Experiment Summary")
-    print(f"  Prompt:       {C.CYAN}{prompt_name}{C.RESET} (v{prompt_version})")
-    print(f"  Model:        {C.CYAN}{model_label} ({llm_model}){C.RESET}")
-    print(f"  Conversation: {C.CYAN}{audio_ref}{C.RESET} ({len(utterances)} utterances)")
-    print(f"  State source: {C.CYAN}{state_path.name}{C.RESET} ({len(steps)} steps)")
-    print(f"  Run name:     {C.CYAN}{run_name}{C.RESET}")
-    print()
+    if mode_idx == 0:
+        # --- Single state file ---
+        state_options = [str(f.relative_to(_PROJECT_ROOT)) for f in state_files]
+        state_idx = prompt_choice("Select state file", state_options)
+        state_path = state_files[state_idx]
+        success(f"State file: {state_path.name}")
 
-    if not prompt_confirm("Proceed?"):
-        info("Aborted.")
-        sys.exit(0)
+        state_data = load_state_file(state_path)
+        audio_ref = state_data.get("conversation", "unknown")
+        num_steps = len(state_data.get("steps", []))
 
-    # 10. Open local file
-    experiments_dir = _PROJECT_ROOT / "experiments" / prompt_name
-    experiments_dir.mkdir(parents=True, exist_ok=True)
-    local_path = experiments_dir / f"{run_name}.txt"
-    local_file = open(local_path, "w", encoding="utf-8")
-    local_file.write(fmt_assist_file_header(
-        prompt_name=prompt_name,
-        prompt_version=prompt_version,
-        model_label=f"{model_label} ({llm_model})",
-        conversation=audio_ref,
-        state_source=state_path.name,
-        num_steps=len(steps),
-        run_name=run_name,
-    ))
-    local_file.flush()
-    success(f"Saving results to {local_path}")
+        default_run = f"{model_slug}_{prompt_name}_v{prompt_version}_{timestamp}"
+        run_name = prompt_string("Run name", default=default_run)
 
-    # 11. Run experiment loop
-    header("Running Experiment")
+        # Summary + confirm
+        header("Experiment Summary")
+        print(f"  Prompt:       {C.CYAN}{prompt_name}{C.RESET} (v{prompt_version})")
+        print(f"  Model:        {C.CYAN}{model_label} ({llm_model}){C.RESET}")
+        print(f"  Conversation: {C.CYAN}{audio_ref}{C.RESET}")
+        print(f"  State source: {C.CYAN}{state_path.name}{C.RESET} ({num_steps} steps)")
+        print(f"  Run name:     {C.CYAN}{run_name}{C.RESET}")
+        print()
 
-    previous_suggestions: List[str] = []
-    suggestions_display: List[Tuple[str, str]] = []
-    total_ttft_ms = 0.0
-    total_e2e_ms = 0.0
-    completed = 0
-    failed = 0
-    shown = 0
-    skipped = 0
-    tag_counts: Dict[str, int] = {}
+        if not prompt_confirm("Proceed?"):
+            info("Aborted.")
+            sys.exit(0)
 
-    for step_idx, step in enumerate(steps):
-        curr_utt_idx = step["utterance_index"]
-        if step_idx == 0:
-            state = initial_state
-        else:
-            state = steps[step_idx - 1]["accumulated_state"]
-
-        prev_utt_idx = steps[step_idx - 1]["utterance_index"] if step_idx > 0 else 0
-        phase = state.get("phase", "?")
-
-        info(f"Step {step_idx + 1}/{len(steps)} · Utterance {prev_utt_idx}→{curr_utt_idx} · Phase: {phase}")
-
-        variables = build_assist_template_variables(
-            utterances=utterances,
-            current_utt_idx=curr_utt_idx,
-            state=state,
-            previous_suggestions=previous_suggestions,
-            labels=labels,
+        header("Running Experiment")
+        result = run_single_assist(
+            langfuse_client=langfuse_client,
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            llm_client_kwargs=llm_client_kwargs,
+            model_label=model_label,
+            state_path=state_path,
+            run_name=run_name,
         )
 
-        transcript_display = variables["new_transcript"]
-        state_summary = fmt_assist_state_summary(state)
+        header("Experiment Complete")
+        _print_assist_summary(result)
 
-        try:
-            messages, _ = compile_prompt(langfuse_client, prompt_name, variables)
-        except Exception as exc:
-            error(f"  Failed to compile prompt: {exc}")
-            failed += 1
-            continue
+    else:
+        # --- All state files ---
+        state_options = [str(f.relative_to(_PROJECT_ROOT)) for f in state_files]
+        info(f"Found {len(state_files)} state file(s):")
+        for opt in state_options:
+            print(f"    {C.DIM}{opt}{C.RESET}")
 
-        try:
-            result = call_llm(
-                messages,
-                provider=llm_provider,
-                model=llm_model,
-                client_kwargs=llm_client_kwargs,
+        # Summary + confirm
+        header("Experiment Summary")
+        print(f"  Prompt:       {C.CYAN}{prompt_name}{C.RESET} (v{prompt_version})")
+        print(f"  Model:        {C.CYAN}{model_label} ({llm_model}){C.RESET}")
+        print(f"  State files:  {C.CYAN}{len(state_files)}{C.RESET}")
+        print()
+
+        if not prompt_confirm("Proceed?"):
+            info("Aborted.")
+            sys.exit(0)
+
+        all_results: List[Dict[str, Any]] = []
+        for sf_idx, state_path in enumerate(state_files):
+            state_data = load_state_file(state_path)
+            audio_ref = state_data.get("conversation", "unknown")
+            audio_stem = audio_ref.rsplit(".", 1)[0] if "." in audio_ref else audio_ref
+
+            run_name = f"{model_slug}_{prompt_name}_v{prompt_version}_{audio_stem}_{timestamp}"
+
+            header(f"Conversation {sf_idx + 1}/{len(state_files)}: {state_path.name}")
+            result = run_single_assist(
+                langfuse_client=langfuse_client,
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                llm_provider=llm_provider,
+                llm_model=llm_model,
+                llm_client_kwargs=llm_client_kwargs,
+                model_label=model_label,
+                state_path=state_path,
+                run_name=run_name,
             )
-            content = result["content"]
-            ttft_ms = result["ttft_ms"]
-            e2e_ms = result["e2e_ms"]
-            total_ttft_ms += ttft_ms
-            total_e2e_ms += e2e_ms
-            completed += 1
-        except Exception as exc:
-            error(f"  LLM call failed: {exc}")
-            failed += 1
-            continue
+            result["state_file"] = state_path.name
+            all_results.append(result)
+            _print_assist_summary(result)
 
-        decision, tag, body = parse_assist_response(content)
+        # Aggregate summary
+        header("All Experiments Complete")
+        total_steps = sum(r["steps"] for r in all_results)
+        total_shown = sum(r["shown"] for r in all_results)
+        total_skipped = sum(r["skipped"] for r in all_results)
+        total_failed = sum(r["failed"] for r in all_results)
+        completed_results = [r for r in all_results if r["steps"] > 0]
+        avg_ttft = sum(r["avg_ttft"] for r in completed_results) / len(completed_results) if completed_results else 0
+        avg_e2e = sum(r["avg_e2e"] for r in completed_results) / len(completed_results) if completed_results else 0
 
-        if decision == "show":
-            shown += 1
-            if tag:
-                tag_counts[tag] = tag_counts.get(tag, 0) + 1
-            previous_suggestions.append(body)
-            suggestions_display.append((tag or "unknown", body))
-            print(f"  {C.GREEN}show|{tag}{C.RESET} · {C.DIM}{body[:80]}{'...' if len(body) > 80 else ''}{C.RESET}")
-        else:
-            skipped += 1
-            print(f"  {C.DIM}skip{C.RESET}")
+        print(f"  Conversations: {C.CYAN}{len(all_results)}{C.RESET}")
+        print(f"  Total steps:   {C.CYAN}{total_steps}{C.RESET}")
+        print(f"  Total shown:   {C.GREEN}{total_shown}{C.RESET} ({int(100 * total_shown / total_steps) if total_steps else 0}%)")
+        print(f"  Total skipped: {C.DIM}{total_skipped}{C.RESET} ({int(100 * total_skipped / total_steps) if total_steps else 0}%)")
+        print(f"  Total failed:  {C.RED}{total_failed}{C.RESET}")
+        if completed_results:
+            print(f"  Avg TTFT:      {C.CYAN}{avg_ttft:.0f}ms{C.RESET}")
+            print(f"  Avg E2E:       {C.CYAN}{avg_e2e:.0f}ms{C.RESET}")
+        print()
+        for r in all_results:
+            show_pct = int(100 * r["shown"] / r["steps"]) if r["steps"] else 0
+            path_display = r.get("local_path", "?")
+            print(f"  {C.DIM}{r.get('state_file', '?')}: {r['shown']}/{r['steps']} shown ({show_pct}%) → {path_display}{C.RESET}")
 
-        print(f"  {C.DIM}TTFT: {ttft_ms:.0f}ms | E2E: {e2e_ms:.0f}ms{C.RESET}")
 
-        local_file.write(fmt_assist_step_block(
-            step_num=step_idx + 1,
-            total_steps=len(steps),
-            prev_utt_idx=prev_utt_idx,
-            curr_utt_idx=curr_utt_idx,
-            phase=phase,
-            ttft_ms=ttft_ms,
-            e2e_ms=e2e_ms,
-            transcript=transcript_display,
-            state_summary=state_summary,
-            decision=decision,
-            tag=tag,
-            body=body,
-            suggestions_display=fmt_assist_suggestions_list(suggestions_display),
-        ))
-        local_file.flush()
+def _print_assist_summary(result: Dict[str, Any]) -> None:
+    """Print a compact summary for a single assist experiment run."""
+    steps = result["steps"]
+    shown = result["shown"]
+    skipped = result["skipped"]
+    failed = result["failed"]
+    avg_ttft = result["avg_ttft"]
+    avg_e2e = result["avg_e2e"]
+    tag_counts = result["tag_counts"]
+    local_path = result.get("local_path", "?")
 
-        time.sleep(0.5)
-
-    # 12. Summary
-    avg_ttft = (total_ttft_ms / completed) if completed else 0.0
-    avg_e2e = (total_e2e_ms / completed) if completed else 0.0
-
-    local_file.write(fmt_assist_footer(
-        total_steps=len(steps),
-        shown=shown,
-        skipped=skipped,
-        avg_ttft=avg_ttft,
-        avg_e2e=avg_e2e,
-        tag_counts=tag_counts,
-    ))
-    local_file.close()
-
-    header("Experiment Complete")
-    print(f"  Steps:     {C.CYAN}{len(steps)}{C.RESET}")
-    print(f"  Shown:     {C.GREEN}{shown}{C.RESET} ({int(100 * shown / len(steps)) if steps else 0}%)")
-    print(f"  Skipped:   {C.DIM}{skipped}{C.RESET} ({int(100 * skipped / len(steps)) if steps else 0}%)")
+    print(f"  Steps:     {C.CYAN}{steps}{C.RESET}")
+    print(f"  Shown:     {C.GREEN}{shown}{C.RESET} ({int(100 * shown / steps) if steps else 0}%)")
+    print(f"  Skipped:   {C.DIM}{skipped}{C.RESET} ({int(100 * skipped / steps) if steps else 0}%)")
     print(f"  Failed:    {C.RED}{failed}{C.RESET}")
+    completed = shown + skipped
     if completed > 0:
         print(f"  Avg TTFT:  {C.CYAN}{avg_ttft:.0f}ms{C.RESET}")
         print(f"  Avg E2E:   {C.CYAN}{avg_e2e:.0f}ms{C.RESET}")
     if tag_counts:
         tag_str = ", ".join(f"{t}={c}" for t, c in sorted(tag_counts.items()))
         print(f"  Tags:      {C.CYAN}{tag_str}{C.RESET}")
-    print(f"\n  Results:   {C.CYAN}{local_path}{C.RESET}")
+    print(f"  Results:   {C.CYAN}{local_path}{C.RESET}")
 
 
 # ---------------------------------------------------------------------------
