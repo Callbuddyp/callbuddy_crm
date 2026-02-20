@@ -2235,54 +2235,26 @@ def main() -> None:
         llm_client_kwargs = {}
         info("Coach mode: using Gemini Flash with tool calling")
 
-        # Prompt source selection
-        prompt_source = prompt_choice("Prompt source?", ["Langfuse", "Local file"])
+        # Fetch prompt config from Langfuse
+        info(f"Fetching prompt config for '{prompt_name}'...")
+        prompt_obj = _with_rate_limit_backoff(
+            lambda: langfuse_client.get_prompt(name=prompt_name, type="chat")
+        )
+        prompt_version = prompt_obj.version
+        prompt_config = prompt_obj.config or {}
+        json_schema = prompt_config.get("json_schema")
+        initial_state = prompt_config.get("initial_state")
+        if not json_schema or not initial_state:
+            error("Prompt config missing json_schema or initial_state")
+            sys.exit(1)
+        success("Loaded json_schema and initial_state from Langfuse")
 
-        if prompt_source == "Local file":
-            prompt_dir = _PROJECT_ROOT / "prompts" / prompt_name
-            if not prompt_dir.exists():
-                error(f"Prompt directory not found: {prompt_dir}")
-                sys.exit(1)
-            local_version = int(prompt_string("Prompt version", default="1"))
-            prompt_version = local_version
-
-            # Load config from local file
-            config_path = prompt_dir / f"v{local_version}_config.json"
-            if not config_path.exists():
-                error(f"Config file not found: {config_path}")
-                sys.exit(1)
-            with config_path.open("r", encoding="utf-8") as f:
-                prompt_config = json.load(f)
-            json_schema = prompt_config.get("json_schema")
-            initial_state = prompt_config.get("initial_state")
-            if not json_schema or not initial_state:
-                error("Config missing json_schema or initial_state")
-                sys.exit(1)
-            success(f"Loaded local config: {config_path}")
-
-            # Build compile function for local files
-            def _compile_local(name, variables):
-                return compile_prompt_local(prompt_dir, local_version, variables)
-            compile_fn = _compile_local
-
-        else:
-            # Fetch from Langfuse
-            info(f"Fetching prompt config for '{prompt_name}'...")
-            prompt_obj = _with_rate_limit_backoff(
-                lambda: langfuse_client.get_prompt(name=prompt_name, type="chat")
-            )
-            prompt_version = prompt_obj.version
-            prompt_config = prompt_obj.config or {}
-            json_schema = prompt_config.get("json_schema")
-            initial_state = prompt_config.get("initial_state")
-            if not json_schema or not initial_state:
-                error("Prompt config missing json_schema or initial_state")
-                sys.exit(1)
-            success("Loaded json_schema and initial_state from Langfuse")
-
-            def _compile_langfuse(name, variables):
-                return compile_prompt(langfuse_client, name, variables)
-            compile_fn = _compile_langfuse
+        # compile_fn wraps compile_prompt — coach-specific variables
+        # (turns_in_current_phase, previous_coach_triggers) are passed through
+        # by run_coach_experiment and handled by Langfuse template compilation
+        def _compile_coach(name, variables):
+            return compile_prompt(langfuse_client, name, variables)
+        compile_fn = _compile_coach
 
         # Patch schema and build response format for coach mode
         json_schema = patch_schema_competitor_enum(json_schema, competitor_ids)
@@ -2326,7 +2298,6 @@ def main() -> None:
         print(f"  Mode:         {C.CYAN}Coach (state + coaching){C.RESET}")
         print(f"  Conversation: {C.CYAN}{audio_stem}{C.RESET} ({len(conv.utterances)} utterances, {len(utterance_indices)} steps)")
         print(f"  Prompt:       {C.CYAN}{prompt_name} (v{prompt_version}){C.RESET}")
-        print(f"  Source:       {C.CYAN}{prompt_source}{C.RESET}")
         print(f"  Model:        {C.CYAN}{model_label}{C.RESET}")
         print(f"  Campaign:     {base_dir}")
         print(f"  Competitors:  {C.CYAN}{len(competitor_ids)}{C.RESET}")
