@@ -33,11 +33,14 @@ _PROJECT_ROOT = _SCRIPTS_DIR.parent
 _SRC_DIR = _PROJECT_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 os.chdir(_PROJECT_ROOT)
 
 from models.conversation import Conversation, Utterance  # noqa: E402
 from services.langfuse import init_langfuse, _with_rate_limit_backoff  # noqa: E402
 from services.llm_client import get_llm_client  # noqa: E402
+from cli_config import save_last_config, load_last_config, print_saved_summary  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # ANSI color helpers
@@ -723,34 +726,109 @@ def upload_items(client, dataset_name: str, items: List[dict], conversation_name
 
 
 # ---------------------------------------------------------------------------
-# Main CLI
+# Config persistence
 # ---------------------------------------------------------------------------
 
-def main() -> None:
-    header("Callbuddy Dataset Generator")
+_SCRIPT_NAME = "create_dataset"
+_FIELD_LABELS = {
+    "type_choice": "Dataset type",
+    "campaign_path": "Campaign path",
+    "dataset_name": "Dataset name",
+    "min_time_ms": "Min time (ms)",
+    "selector_prompt_name": "Selector prompt",
+    "eval_target_count": "Target count",
+}
 
-    # 1. Select dataset type(s)
+
+def _parse_type_choice(type_choice: str) -> List[int]:
+    """Parse type_choice string to list of selected type ints."""
+    if type_choice.startswith("1"):
+        return [1]
+    elif type_choice.startswith("2"):
+        return [2]
+    elif type_choice.startswith("3"):
+        return [3]
+    elif type_choice.startswith("4"):
+        return [4]
+    return []
+
+
+def _collect_inputs() -> Dict[str, Any]:
+    """Collect interactive inputs, return as config dict."""
+    # 1. Dataset type
     type_choice = prompt_choice(
         "Which dataset type(s) do you want to generate?",
         ["1 - Incremental", "2 - Full", "3 - Stateful Incremental", "4 - Evaluation Sampler"],
     )
-    selected_types: List[int] = []
-    if type_choice.startswith("1"):
-        selected_types = [1]
-    elif type_choice.startswith("2"):
-        selected_types = [2]
-    elif type_choice.startswith("3"):
-        selected_types = [3]
-    elif type_choice.startswith("4"):
-        selected_types = [4]
-
-    info(f"Selected types: {selected_types}")
 
     # 2. Campaign path
     campaign_path = prompt_string(
         "Campaign path (relative to customer_data/)",
         prefix="customer_data/",
     )
+
+    # 3. Dataset name (for types 1, 2, 4)
+    dataset_name = ""
+    selected_types = _parse_type_choice(type_choice)
+    if 1 in selected_types or 2 in selected_types or 4 in selected_types:
+        dataset_name = prompt_string("Dataset name", default="")
+
+    # 4. Type-specific: min_time_ms (type 1)
+    min_time_ms = 0
+    if 1 in selected_types:
+        min_time_ms = prompt_int("Min time between customer utterances (ms)", default=0)
+
+    # 5. Type-specific: eval sampler params (type 4)
+    selector_prompt_name = "case_identifier"
+    eval_target_count = 10
+    if 4 in selected_types:
+        selector_prompt_name = prompt_string(
+            "Langfuse selector prompt name",
+            default="case_identifier",
+        )
+        eval_target_count = prompt_int("Target indices per conversation", default=10)
+
+    return {
+        "type_choice": type_choice,
+        "campaign_path": campaign_path,
+        "dataset_name": dataset_name,
+        "min_time_ms": min_time_ms,
+        "selector_prompt_name": selector_prompt_name,
+        "eval_target_count": eval_target_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main CLI
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    header("Callbuddy Dataset Generator")
+
+    # --- Config reuse ---
+    saved = load_last_config(_SCRIPT_NAME)
+    if saved:
+        header("Saved Configuration")
+        print_saved_summary(saved, _FIELD_LABELS)
+        if prompt_confirm("Reuse this configuration?"):
+            cfg = saved
+        else:
+            cfg = _collect_inputs()
+    else:
+        cfg = _collect_inputs()
+
+    # Unpack config
+    type_choice = cfg["type_choice"]
+    campaign_path = cfg["campaign_path"]
+    dataset_name = cfg.get("dataset_name", "")
+    min_time_ms = cfg.get("min_time_ms", 0)
+    selector_prompt_name = cfg.get("selector_prompt_name", "case_identifier")
+    eval_target_count = cfg.get("eval_target_count", 10)
+    selected_types = _parse_type_choice(type_choice)
+
+    info(f"Selected types: {selected_types}")
+
+    # Validate campaign path
     base_dir = (_PROJECT_ROOT / "customer_data" / campaign_path).resolve()
     if not base_dir.exists():
         error(f"Directory not found: {base_dir}")
@@ -763,10 +841,9 @@ def main() -> None:
     language = config.get("campaign", {}).get("language", "Dansk")
     speaker_map = load_speaker_map(base_dir)
 
-    # 4. Dataset name
-    dataset_name = ""
-    if 1 in selected_types or 2 in selected_types or 4 in selected_types:
-        dataset_name = prompt_string("Dataset name", default=campaign_id)
+    # Default dataset_name to campaign_id when empty
+    if not dataset_name:
+        dataset_name = campaign_id
 
     # 5. Load conversations
     #    Each entry: (audio_name, audio_stem, conversation, file_stem)
@@ -781,32 +858,14 @@ def main() -> None:
         audio_name, audio_stem, conv = parse_conversation(raw)
         conversations.append((audio_name, audio_stem, conv, cf.stem))
 
-    # 6. Type-specific parameters
-    min_time_ms = 0
-
+    # 6. Type-specific: show item count for type 1
     if 1 in selected_types:
-        while True:
-            min_time_ms = prompt_int("Min time between customer utterances (ms)", default=0)
-            # Show count
-            total_count = 0
-            for audio_name, audio_stem, conv, _ in conversations:
-                cid = get_customer_speaker_id(audio_stem, speaker_map)
-                items = generate_incremental_items(audio_name, audio_stem, conv, speaker_label_map(audio_stem, speaker_map), min_time_ms, cid)
-                total_count += len(items)
-            info(f"With min_time_ms={min_time_ms}: {C.BOLD}{total_count}{C.RESET} incremental items across {len(conversations)} conversation(s)")
-            if prompt_confirm("Use this setting?"):
-                break
-
-    # Type 4 parameters
-    selector_prompt_name = "case_identifier"
-    eval_target_count = 10
-
-    if 4 in selected_types:
-        selector_prompt_name = prompt_string(
-            "Langfuse selector prompt name",
-            default="case_identifier",
-        )
-        eval_target_count = prompt_int("Target indices per conversation", default=10)
+        total_count = 0
+        for audio_name, audio_stem, conv, _ in conversations:
+            cid = get_customer_speaker_id(audio_stem, speaker_map)
+            items = generate_incremental_items(audio_name, audio_stem, conv, speaker_label_map(audio_stem, speaker_map), min_time_ms, cid)
+            total_count += len(items)
+        info(f"With min_time_ms={min_time_ms}: {C.BOLD}{total_count}{C.RESET} incremental items across {len(conversations)} conversation(s)")
 
     # stateful_datasets: list of (ds_name, audio_name, audio_stem, conv, initial_state, steps, item_count) for type 3
     stateful_datasets: List[Tuple[str, str, str, Conversation, Dict[str, Any], List[Tuple[int, Dict[str, Any]]], int]] = []
@@ -944,6 +1003,8 @@ def main() -> None:
             print(f"      {m_audio_stem}: {len(sel_indices)} indices")
         print(f"    Total items: {C.BOLD}{eval_total}{C.RESET}")
     print()
+
+    save_last_config(_SCRIPT_NAME, cfg)
 
     if not prompt_confirm("Generate and upload to Langfuse?"):
         info("Aborted.")
