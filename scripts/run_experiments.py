@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1440,6 +1441,22 @@ def run_single_assist(
         "steps": len(steps), "shown": shown, "skipped": skipped, "failed": failed,
         "avg_ttft": avg_ttft, "avg_e2e": avg_e2e, "tag_counts": tag_counts, "local_path": str(local_path),
     }
+
+
+def _parse_max_workers(raw: str, total: int) -> int:
+    """Parse a max_workers string from user input.
+
+    Returns the parsed value clamped to [1, total], or `total` on empty/invalid input.
+    """
+    if not raw.strip():
+        return total
+    try:
+        n = int(raw.strip())
+        if n < 1:
+            return total
+        return min(n, total)
+    except ValueError:
+        return total
 
 
 def run_assist_experiment() -> None:
