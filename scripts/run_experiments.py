@@ -1385,7 +1385,7 @@ def run_single_assist(
             failed += 1
             continue
 
-        decision, tag, label, body = parse_assist_response(content)
+        decision, tag, label, body, reasoning = parse_assist_response(content)
 
         if decision == "show":
             shown += 1
@@ -1416,6 +1416,7 @@ def run_single_assist(
             label=label,
             body=body,
             suggestions_display=fmt_assist_suggestions_list(suggestions_display),
+            reasoning=reasoning,
         ))
         local_file.flush()
 
