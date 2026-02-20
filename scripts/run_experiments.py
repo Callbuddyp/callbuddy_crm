@@ -910,12 +910,19 @@ def fmt_assist_step_block(
     label: Optional[str],
     body: str,
     suggestions_display: str,
+    reasoning: str = "",
 ) -> str:
     label_part = f"|{label}" if label else ""
     decision_line = f"show|{tag}{label_part}" if decision == "show" else "skip"
 
     # Format transcript with indentation
     indented_transcript = _indent_transcript_txt(transcript)
+
+    # Build reasoning box (optional)
+    reasoning_section = ""
+    if reasoning:
+        reasoning_lines = reasoning.strip().split("\n")
+        reasoning_section = _box("Reasoning", [l.strip() for l in reasoning_lines]) + "\n\n"
 
     # Build state box
     state_lines = state_summary.strip().split("\n")
@@ -940,6 +947,7 @@ def fmt_assist_step_block(
         f"\n\n[Step {step_num}/{total_steps} \u00b7 Utterances {prev_utt_idx}\u2013{curr_utt_idx}"
         f" \u00b7 {ttft_ms:.0f}ms TTFT \u00b7 {e2e_ms:.0f}ms E2E]\n\n"
         f"{indented_transcript}\n\n"
+        f"{reasoning_section}"
         f"{state_box}\n\n"
         f"{decision_box}\n\n"
         f"{suggestions_box}\n"
