@@ -31,6 +31,8 @@ _PROJECT_ROOT = _SCRIPTS_DIR.parent
 _SRC_DIR = _PROJECT_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 os.chdir(_PROJECT_ROOT)
 
 from openai import OpenAI  # noqa: E402
@@ -38,6 +40,18 @@ from models.conversation import Conversation, Utterance  # noqa: E402
 from services.langfuse import init_langfuse, _with_rate_limit_backoff  # noqa: E402
 from services.llm_client import get_llm_client, _retry_on_rate_limit  # noqa: E402
 from utils import load_env_value  # noqa: E402
+from cli_config import save_last_config, load_last_config, print_saved_summary  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Config persistence constants
+# ---------------------------------------------------------------------------
+_SCRIPT_NAME = "run_experiments"
+_FIELD_LABELS = {
+    "experiment_mode": "Mode",
+    "prompt_name": "Prompt",
+    "model_choice": "Model key",
+    "dataset_name": "Dataset name",
+}
 
 # ---------------------------------------------------------------------------
 # ANSI color helpers
@@ -981,20 +995,16 @@ def fmt_assist_footer(
 
 
 # ---------------------------------------------------------------------------
-# Main CLI
+# Input collection helpers (for config persistence)
 # ---------------------------------------------------------------------------
 
-def run_dataset_experiment() -> None:
-    """Run a dataset-based experiment: prompt + model against Langfuse dataset items."""
-    header("Dataset Experiment")
-
-    # 1. Prompt name
+def _collect_dataset_inputs() -> Dict[str, Any]:
+    """Collect inputs for dataset experiment mode."""
     prompt_name = prompt_string("Prompt name (from Langfuse)")
     if not prompt_name:
         error("Prompt name is required.")
         sys.exit(1)
 
-    # 2. Model selection
     print(f"\n{C.BOLD}Available models:{C.RESET}")
     for key, entry in AVAILABLE_MODELS.items():
         marker = " (default)" if key == DEFAULT_MODEL_KEY else ""
@@ -1003,6 +1013,56 @@ def run_dataset_experiment() -> None:
     if model_choice not in AVAILABLE_MODELS:
         error(f"Invalid choice '{model_choice}'. Using default.")
         model_choice = DEFAULT_MODEL_KEY
+
+    dataset_name = prompt_string("Dataset name (from Langfuse)")
+    if not dataset_name:
+        error("Dataset name is required.")
+        sys.exit(1)
+
+    return {
+        "experiment_mode": 0,
+        "prompt_name": prompt_name,
+        "model_choice": model_choice,
+        "dataset_name": dataset_name,
+    }
+
+
+def _collect_assist_inputs() -> Dict[str, Any]:
+    """Collect inputs for assist experiment mode."""
+    prompt_name = prompt_string("Assist prompt name (from Langfuse)", default="elg_b2c_objection_assist")
+    if not prompt_name:
+        error("Prompt name is required.")
+        sys.exit(1)
+
+    print(f"\n{C.BOLD}Available models:{C.RESET}")
+    for key, entry in AVAILABLE_MODELS.items():
+        marker = " (default)" if key == DEFAULT_MODEL_KEY else ""
+        print(f"  {C.CYAN}{key}{C.RESET}) {entry['label']}{marker}")
+    model_choice = prompt_string("Select model", default=DEFAULT_MODEL_KEY)
+    if model_choice not in AVAILABLE_MODELS:
+        error(f"Invalid choice '{model_choice}'. Using default.")
+        model_choice = DEFAULT_MODEL_KEY
+
+    return {
+        "experiment_mode": 1,
+        "prompt_name": prompt_name,
+        "model_choice": model_choice,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main CLI
+# ---------------------------------------------------------------------------
+
+def run_dataset_experiment(cfg: Dict[str, Any]) -> None:
+    """Run a dataset-based experiment: prompt + model against Langfuse dataset items."""
+    header("Dataset Experiment")
+
+    # Unpack config
+    prompt_name = cfg["prompt_name"]
+    model_choice = cfg["model_choice"]
+    dataset_name = cfg["dataset_name"]
+
     selected = AVAILABLE_MODELS[model_choice]
     llm_provider = selected["provider"]
     llm_model = selected["model"]
@@ -1010,13 +1070,7 @@ def run_dataset_experiment() -> None:
     model_label = selected["label"]
     success(f"Model: {model_label}")
 
-    # 3. Dataset name
-    dataset_name = prompt_string("Dataset name (from Langfuse)")
-    if not dataset_name:
-        error("Dataset name is required.")
-        sys.exit(1)
-
-    # 4. Init Langfuse + fetch prompt
+    # Init Langfuse + fetch prompt
     langfuse_client = init_langfuse(push_to_langfuse=True)
     if langfuse_client is None:
         error("Could not initialize Langfuse. Check your .env credentials.")
@@ -1116,6 +1170,8 @@ def run_dataset_experiment() -> None:
     if extra_keys:
         print(f"  Unused keys:  {C.DIM}{', '.join(sorted(extra_keys))}{C.RESET}")
     print()
+
+    save_last_config(_SCRIPT_NAME, cfg)
 
     if not prompt_confirm("Proceed?"):
         info("Aborted.")
@@ -1459,9 +1515,20 @@ def _parse_max_workers(raw: str, total: int) -> int:
         return total
 
 
-def run_assist_experiment() -> None:
+def run_assist_experiment(cfg: Dict[str, Any]) -> None:
     """Run an assist experiment: walk through conversation(s) with pre-computed state."""
     header("Assist Experiment")
+
+    # Unpack config
+    prompt_name = cfg["prompt_name"]
+    model_choice = cfg["model_choice"]
+
+    selected = AVAILABLE_MODELS[model_choice]
+    llm_provider = selected["provider"]
+    llm_model = selected["model"]
+    llm_client_kwargs = selected.get("client_kwargs", {})
+    model_label = selected["label"]
+    success(f"Model: {model_label}")
 
     # 1. Init Langfuse
     langfuse_client = init_langfuse(push_to_langfuse=True)
@@ -1469,12 +1536,6 @@ def run_assist_experiment() -> None:
         error("Could not initialize Langfuse. Check your .env credentials.")
         sys.exit(1)
     success("Langfuse initialized")
-
-    # 2. Prompt name
-    prompt_name = prompt_string("Assist prompt name (from Langfuse)", default="elg_b2c_objection_assist")
-    if not prompt_name:
-        error("Prompt name is required.")
-        sys.exit(1)
 
     info(f"Fetching prompt '{prompt_name}'...")
     try:
@@ -1492,23 +1553,7 @@ def run_assist_experiment() -> None:
     prompt_version = prompt_obj.version
     success(f"Prompt '{prompt_name}' v{prompt_version}")
 
-    # 3. Model selection
-    print(f"\n{C.BOLD}Available models:{C.RESET}")
-    for key, entry in AVAILABLE_MODELS.items():
-        marker = " (default)" if key == DEFAULT_MODEL_KEY else ""
-        print(f"  {C.CYAN}{key}{C.RESET}) {entry['label']}{marker}")
-    model_choice = prompt_string("Select model", default=DEFAULT_MODEL_KEY)
-    if model_choice not in AVAILABLE_MODELS:
-        error(f"Invalid choice '{model_choice}'. Using default.")
-        model_choice = DEFAULT_MODEL_KEY
-    selected = AVAILABLE_MODELS[model_choice]
-    llm_provider = selected["provider"]
-    llm_model = selected["model"]
-    llm_client_kwargs = selected.get("client_kwargs", {})
-    model_label = selected["label"]
-    success(f"Model: {model_label}")
-
-    # 4. Mode selection
+    # Mode selection
     customer_data_dir = _PROJECT_ROOT / "customer_data"
     state_files = discover_state_files(customer_data_dir)
     if not state_files:
@@ -1546,6 +1591,8 @@ def run_assist_experiment() -> None:
         print(f"  Run name:     {C.CYAN}{run_name}{C.RESET}")
         print()
 
+        save_last_config(_SCRIPT_NAME, cfg)
+
         if not prompt_confirm("Proceed?"):
             info("Aborted.")
             sys.exit(0)
@@ -1579,6 +1626,8 @@ def run_assist_experiment() -> None:
         print(f"  Model:        {C.CYAN}{model_label} ({llm_model}){C.RESET}")
         print(f"  State files:  {C.CYAN}{len(state_files)}{C.RESET}")
         print()
+
+        save_last_config(_SCRIPT_NAME, cfg)
 
         if not prompt_confirm("Proceed?"):
             info("Aborted.")
@@ -1685,15 +1734,32 @@ def _print_assist_summary(result: Dict[str, Any]) -> None:
 def main() -> None:
     header("Langfuse Experiment Runner")
 
-    mode_idx = prompt_choice("Select experiment mode", [
-        "Dataset experiment (prompt + model vs Langfuse dataset)",
-        "Assist experiment (walk conversation with pre-computed state)",
-    ])
-
-    if mode_idx == 0:
-        run_dataset_experiment()
+    # --- Config reuse ---
+    saved = load_last_config(_SCRIPT_NAME)
+    if saved:
+        header("Saved Configuration")
+        print_saved_summary(saved, _FIELD_LABELS)
+        if prompt_confirm("Reuse this configuration?"):
+            cfg = saved
+        else:
+            cfg = None  # will collect fresh below
     else:
-        run_assist_experiment()
+        cfg = None
+
+    if cfg is None:
+        mode_idx = prompt_choice("Select experiment mode", [
+            "Dataset experiment (prompt + model vs Langfuse dataset)",
+            "Assist experiment (walk conversation with pre-computed state)",
+        ])
+        if mode_idx == 0:
+            cfg = _collect_dataset_inputs()
+        else:
+            cfg = _collect_assist_inputs()
+
+    if cfg["experiment_mode"] == 0:
+        run_dataset_experiment(cfg)
+    else:
+        run_assist_experiment(cfg)
 
 
 if __name__ == "__main__":
