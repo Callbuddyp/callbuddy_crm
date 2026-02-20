@@ -1560,6 +1560,267 @@ def run_experiment(
 
 
 # ---------------------------------------------------------------------------
+# Coach experiment runner
+# ---------------------------------------------------------------------------
+
+def _format_coach_triggers_txt(triggers: List[dict]) -> str:
+    """Format coach triggers with box-drawing characters for the TXT log."""
+    if not triggers:
+        return ""
+    lines = ["    \u256d\u2500 Coach Triggers"]
+    for t in triggers:
+        lines.append(f"    \u2502  {t['tag']}|{t['label']}")
+        text = t["args"].get("suggestion_text") or t["args"].get("info_content") or ""
+        if text:
+            lines.append(f"    \u2502    {text[:120]}{'...' if len(text) > 120 else ''}")
+    lines.append("    \u2570\u2500")
+    return "\n".join(lines)
+
+
+def run_coach_experiment(
+    prompt_name: str,
+    prompt_version: int,
+    llm_model: str,
+    llm_client_kwargs: Dict[str, Any],
+    response_format: Dict[str, Any],
+    initial_state: Dict[str, Any],
+    utterance_indices: List[int],
+    utterances: List[Utterance],
+    labels: Dict[int, str],
+    audio_name: str,
+    campaign_context: str,
+    output_dir: Path,
+    run_name: str,
+    model_label: str,
+    compile_fn: Callable,
+    provider_lookup: Optional[Callable[[str], Optional[str]]] = None,
+    valid_competitor_ids: Optional[List[str]] = None,
+) -> List[dict]:
+    """Run coach state patcher experiment with tool calling.
+
+    Similar to run_experiment but uses tool calling for coach suggestions
+    and tracks coach-specific state (turns_in_current_phase, previous_coach_triggers).
+
+    Args:
+        compile_fn: Callable taking (prompt_name, variables) -> (messages, config).
+            Supports both Langfuse and local prompt compilation.
+
+    Returns the list of state steps for .state.json output.
+    """
+    # Prepare output files
+    output_dir.mkdir(parents=True, exist_ok=True)
+    state_json_path = output_dir / f"{run_name}.state.json"
+    txt_path = output_dir / f"{run_name}.txt"
+    with txt_path.open("w", encoding="utf-8") as f:
+        write_txt_header(f, run_name, prompt_name, prompt_version, model_label, llm_model, audio_name, run_name)
+    success(f"State JSON:  {state_json_path}")
+    success(f"TXT log:     {txt_path}")
+
+    # Main loop
+    state = deep_copy_state(initial_state)
+    prev_utterance_index = -1
+    step_count = 0
+    state_steps: List[dict] = []
+
+    # Coach-specific tracking
+    turns_in_current_phase = 0
+    previous_coach_triggers: List[str] = []
+    all_coach_suggestions: List[dict] = []
+
+    # Build tool declarations
+    tool_declarations = build_coach_tool_declarations(competitor_ids=valid_competitor_ids)
+
+    for step, utterance_index in enumerate(utterance_indices):
+        # Derive old (context) and new transcript segments
+        new_start = prev_utterance_index + 1
+        new_end = utterance_index
+        old_transcript, new_transcript = build_transcript_variables(
+            utterances, new_start, new_end, labels
+        )
+
+        if not new_transcript.strip():
+            warn(f"Step {step}: empty transcript segment (idx {new_start}-{new_end}), skipping")
+            prev_utterance_index = utterance_index
+            continue
+
+        info(f"Step {step}: utterance_index={utterance_index} (new: {new_start}-{new_end})")
+        print(f"  {C.DIM}{new_transcript[:120]}{'...' if len(new_transcript) > 120 else ''}{C.RESET}")
+
+        # Compile prompt with coach-specific variables
+        variables = {
+            "current_state": json.dumps(state, ensure_ascii=False, indent=2),
+            "old_transcript": old_transcript,
+            "new_transcript": new_transcript,
+            "turns_in_current_phase": str(turns_in_current_phase),
+            "previous_coach_triggers": "\n".join(previous_coach_triggers) if previous_coach_triggers else "(ingen)",
+        }
+        if campaign_context:
+            variables["campaign_context"] = campaign_context
+
+        try:
+            messages, _ = compile_fn(prompt_name, variables)
+        except Exception as exc:
+            error(f"Failed to compile prompt: {exc}")
+            prev_utterance_index = utterance_index
+            continue
+
+        # Build coach tool handler for this step
+        step_suggestions: List[dict] = []
+
+        def coach_tool_handler(tool_name: str, args: dict) -> str:
+            # Coach tools — log suggestion and return ack
+            if tool_name in ("fire_objection_assist", "fire_momentum_assist", "fire_info_card"):
+                tag_map = {
+                    "fire_objection_assist": "objection",
+                    "fire_momentum_assist": "momentum",
+                    "fire_info_card": "info",
+                }
+                tag = tag_map.get(tool_name, "unknown")
+                label = args.get("suggestion_label", "")
+
+                step_suggestions.append({
+                    "tool": tool_name,
+                    "tag": tag,
+                    "label": label,
+                    "args": args,
+                    "step": step,
+                })
+
+                # Build dedup key for previous_coach_triggers
+                if tool_name == "fire_objection_assist":
+                    dedup_key = f"objection_assist({args.get('objection_id', '')})"
+                elif tool_name == "fire_momentum_assist":
+                    phase = state.get("current_phase", "unknown")
+                    dedup_key = f"momentum_assist({phase})"
+                else:
+                    dedup_key = f"info_card({args.get('info_type', args.get('suggestion_label', ''))})"
+                previous_coach_triggers.append(dedup_key)
+
+                info(f"  Coach: {tag}|{label}")
+                return "ack"
+
+            # Provider lookup tool — fetch competitor data
+            if tool_name == "set_provider_knowledge":
+                provider_name = args.get("provider_name", "")
+                if provider_lookup and provider_name:
+                    description = provider_lookup(provider_name)
+                    if description:
+                        state["provider_knowledge"] = {
+                            "provider_name": provider_name,
+                            "description": description,
+                        }
+                        info(f"  Provider: loaded data for '{provider_name}' ({len(description)} chars)")
+                        return f"Provider data loaded for {provider_name}:\n{description}"
+                return f"No data found for provider '{provider_name}'"
+
+            return f"Unknown tool: {tool_name}"
+
+        # Run LLM call with tool calling
+        raw_response = None
+        patches = None
+
+        try:
+            llm_result = call_llm_with_multi_tools(
+                messages, model=llm_model,
+                tool_declarations=tool_declarations,
+                tool_handler=coach_tool_handler,
+                client_kwargs=llm_client_kwargs,
+                response_format=response_format,
+                provider="gemini",
+            )
+
+            raw_response = llm_result["content"]
+            ttft_ms = llm_result["ttft_ms"]
+            e2e_ms = llm_result["e2e_ms"]
+            tool_calls_log = llm_result.get("tool_calls", [])
+
+            info(f"LLM responded — TTFT: {ttft_ms:.0f}ms | E2E: {e2e_ms:.0f}ms | Tools: {len(tool_calls_log)}")
+
+            # Parse and apply patches
+            patches = parse_patch_response(raw_response)
+            old_phase = state.get("current_phase")
+            state = apply_patches(state, patches, provider_lookup=provider_lookup, valid_competitor_ids=valid_competitor_ids)
+            new_phase = state.get("current_phase")
+
+            # Track phase changes for turns_in_current_phase
+            if new_phase != old_phase:
+                turns_in_current_phase = 0
+            else:
+                turns_in_current_phase += 1
+
+        except json.JSONDecodeError as exc:
+            error(f"Failed to parse patch response: {exc}")
+            if raw_response:
+                print(f"  {C.DIM}Raw: {raw_response[:300]}{C.RESET}")
+            prev_utterance_index = utterance_index
+            turns_in_current_phase += 1
+            continue
+        except Exception as exc:
+            error(f"Step {step} failed: {exc}")
+            if raw_response:
+                print(f"  {C.DIM}Raw: {raw_response[:300]}{C.RESET}")
+            prev_utterance_index = utterance_index
+            turns_in_current_phase += 1
+            continue
+
+        # Collect coach suggestions from this step
+        all_coach_suggestions.extend(step_suggestions)
+
+        success(f"Applied {len(patches)} patches, {len(step_suggestions)} coach triggers")
+        print(f"\n{C.BOLD}Current state:{C.RESET}")
+        print(f"{C.DIM}{json.dumps(state, ensure_ascii=False, indent=2)}{C.RESET}\n")
+
+        # Collect state step with coach triggers
+        state_steps.append({
+            "utterance_index": utterance_index,
+            "accumulated_state": deep_copy_state(state),
+            "coach_triggers": step_suggestions,
+        })
+
+        # Write TXT log with coach triggers
+        with txt_path.open("a", encoding="utf-8") as f:
+            write_txt_step(f, step, new_start, new_end, ttft_ms, e2e_ms, utterances, labels, patches, tool_calls=tool_calls_log)
+            coach_txt = _format_coach_triggers_txt(step_suggestions)
+            if coach_txt:
+                f.write("\n" + coach_txt + "\n")
+        step_count += 1
+
+        prev_utterance_index = utterance_index
+        progress(step + 1, len(utterance_indices), f"utt={utterance_index}")
+
+        # Small delay to avoid rate limits
+        time.sleep(0.5)
+
+    # Write TXT footer with coach summary
+    with txt_path.open("a", encoding="utf-8") as f:
+        write_txt_footer(f, step_count)
+        if all_coach_suggestions:
+            f.write(f"\n  Coach triggers total: {len(all_coach_suggestions)}\n")
+            by_tag: Dict[str, int] = {}
+            for s in all_coach_suggestions:
+                by_tag[s["tag"]] = by_tag.get(s["tag"], 0) + 1
+            for tag, count in sorted(by_tag.items()):
+                f.write(f"    {tag}: {count}\n")
+
+    # Write .state.json
+    state_json_data = {
+        "conversation": audio_name,
+        "initial_state": initial_state,
+        "steps": state_steps,
+        "coach_summary": {
+            "total_triggers": len(all_coach_suggestions),
+            "by_tag": {s["tag"]: sum(1 for x in all_coach_suggestions if x["tag"] == s["tag"]) for s in all_coach_suggestions},
+            "triggers": all_coach_suggestions,
+        },
+    }
+    with state_json_path.open("w", encoding="utf-8") as f:
+        json.dump(state_json_data, f, ensure_ascii=False, indent=2)
+
+    success(f"Processed {step_count} steps for '{audio_name}' ({len(all_coach_suggestions)} coach triggers)")
+    return state_steps
+
+
+# ---------------------------------------------------------------------------
 # Main CLI
 # ---------------------------------------------------------------------------
 
