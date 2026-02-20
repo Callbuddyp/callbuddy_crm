@@ -35,6 +35,8 @@ _PROJECT_ROOT = _SCRIPTS_DIR.parent
 _SRC_DIR = _PROJECT_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 os.chdir(_PROJECT_ROOT)
 
 from openai import OpenAI  # noqa: E402
@@ -42,6 +44,7 @@ from models.conversation import Conversation, Utterance  # noqa: E402
 from services.langfuse import init_langfuse, _with_rate_limit_backoff  # noqa: E402
 from services.llm_client import get_llm_client, _retry_on_rate_limit, _messages_to_contents  # noqa: E402
 from utils import load_env_value  # noqa: E402
+from cli_config import save_last_config, load_last_config, print_saved_summary  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # ANSI color helpers
@@ -123,7 +126,8 @@ def _format_tool_calls_txt(tool_calls: List[dict]) -> str:
     for tc in tool_calls:
         name = tc.get("name", "unknown")
         args = tc.get("args", {})
-        resp_len = tc.get("response_length", 0)
+        resp = tc.get("response", "")
+        resp_len = len(resp) if isinstance(resp, str) else 0
         args_str = ", ".join(f'{k}="{v}"' for k, v in args.items())
         lines.append("    \u256d\u2500 Tool Call")
         lines.append(f"    \u2502  {name}({args_str})")
@@ -336,6 +340,9 @@ def apply_patches(
         if op == "set_phase":
             new_phase = patch["phase"]
             if is_v15:
+                # v15: skip redundant set_phase to same phase
+                if new_phase == state.get("current_phase"):
+                    continue
                 # v15: append new phase entry, retain notes in completed phase
                 state["phases"].append({"phase": new_phase, "notes": []})
                 state["current_phase"] = new_phase
@@ -1179,6 +1186,7 @@ def call_llm_with_multi_tools(
     response_format: Optional[Dict] = None,
     provider: str = "gemini",
     max_tool_calls: int = 4,
+    google_search: bool = False,
 ) -> Dict[str, Any]:
     """Call Gemini with multiple tools. Generic tool dispatch by name.
 
@@ -1203,29 +1211,37 @@ def call_llm_with_multi_tools(
             raise ValueError("GEMINI_API_KEY is required")
         client = genai.Client(api_key=api_key)
 
-    # Convert OpenAI-style messages to types.Content objects
-    raw_contents = _messages_to_contents(messages)
-    if not raw_contents:
+    # Extract system instruction and convert remaining messages to Gemini contents
+    system_parts: List[str] = []
+    non_system_messages: List[dict] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user")
+        text = str(msg.get("content") or "").strip()
+        if not text:
+            continue
+        if role == "system":
+            system_parts.append(text)
+        else:
+            non_system_messages.append(msg)
+
+    raw_contents = _messages_to_contents(non_system_messages)
+    if not raw_contents and not system_parts:
         raise ValueError("At least one message with text content is required")
     contents = [
         types.Content(role=c["role"], parts=[types.Part(text=p["text"]) for p in c["parts"]])
         for c in raw_contents
     ]
+    # If no user messages remain, move system text to a user message
+    if not contents and system_parts:
+        contents = [types.Content(role="user", parts=[types.Part(text="\n\n".join(system_parts))])]
+        system_parts = []
 
-    # Build response schema kwargs (applied only after tools are removed)
-    response_schema_kwargs: dict = {}
-    if response_format is not None:
-        fmt_type = response_format.get("type")
-        if fmt_type in ("json_object", "json_schema"):
-            response_schema_kwargs["response_mime_type"] = "application/json"
-        if fmt_type == "json_schema":
-            schema = response_format.get("json_schema", {}).get("schema")
-            if schema:
-                response_schema_kwargs["response_schema"] = schema
-
-    # Build config with tools (no response schema — conflicts with tool calling)
+    # Build config with tools + structured output (Gemini 3 supports both)
+    tools_list = [types.Tool(function_declarations=tool_declarations)]
+    if google_search:
+        tools_list.append(types.Tool(google_search=types.GoogleSearch()))
     config_kwargs: dict = {
-        "tools": [types.Tool(function_declarations=tool_declarations)],
+        "tools": tools_list,
         "tool_config": types.ToolConfig(
             function_calling_config=types.FunctionCallingConfig(mode="AUTO"),
         ),
@@ -1233,6 +1249,16 @@ def call_llm_with_multi_tools(
             thinking_level=types.ThinkingLevel.LOW,
         ),
     }
+    if response_format is not None:
+        fmt_type = response_format.get("type")
+        if fmt_type in ("json_object", "json_schema"):
+            config_kwargs["response_mime_type"] = "application/json"
+        if fmt_type == "json_schema":
+            schema = response_format.get("json_schema", {}).get("schema")
+            if schema:
+                config_kwargs["response_schema"] = schema
+    if system_parts:
+        config_kwargs["system_instruction"] = "\n\n".join(system_parts)
 
     tool_calls_log: List[dict] = []
     tool_call_count = 0
@@ -1287,11 +1313,10 @@ def call_llm_with_multi_tools(
                 ))],
             ))
 
-            # After max tool calls, remove tools and force JSON
+            # After max tool calls, remove tools (schema already active)
             if tool_call_count >= max_tool_calls:
                 config_kwargs.pop("tools", None)
                 config_kwargs.pop("tool_config", None)
-                config_kwargs.update(response_schema_kwargs)
             continue
 
         # Text response — done
@@ -1627,10 +1652,13 @@ def run_coach_experiment(
     previous_coach_triggers: List[str] = []
     all_coach_suggestions: List[dict] = []
 
-    # Build tool declarations
+    # Build tool declarations (rebuilt each step to drop provider tool after use)
     tool_declarations = build_coach_tool_declarations(competitor_ids=valid_competitor_ids)
 
     for step, utterance_index in enumerate(utterance_indices):
+        # Remove provider lookup tool once provider_knowledge is populated
+        if state.get("provider_knowledge") and valid_competitor_ids:
+            tool_declarations = build_coach_tool_declarations(competitor_ids=None)
         # Derive old (context) and new transcript segments
         new_start = prev_utterance_index + 1
         new_end = utterance_index
@@ -1777,9 +1805,21 @@ def run_coach_experiment(
             "coach_triggers": step_suggestions,
         })
 
-        # Write TXT log with coach triggers
+        # Write TXT log with input variables and coach triggers
         with txt_path.open("a", encoding="utf-8") as f:
             write_txt_step(f, step, new_start, new_end, ttft_ms, e2e_ms, utterances, labels, patches, tool_calls=tool_calls_log)
+            # Log ALL input variables the model received for this step
+            f.write(f"\n    ╭─ Input Variables\n")
+            for vk, vv in variables.items():
+                if vk == "campaign_context":
+                    f.write(f"    │  {vk}: ({len(vv)} chars, omitted)\n")
+                elif "\n" in vv or len(vv) > 200:
+                    f.write(f"    │  {vk} ({len(vv)} chars):\n")
+                    for line in vv.splitlines():
+                        f.write(f"    │    {line}\n")
+                else:
+                    f.write(f"    │  {vk}: {vv}\n")
+            f.write(f"    ╰─\n")
             coach_txt = _format_coach_triggers_txt(step_suggestions)
             if coach_txt:
                 f.write("\n" + coach_txt + "\n")
@@ -1820,13 +1860,23 @@ def run_coach_experiment(
     return state_steps
 
 
+_SCRIPT_NAME = "run_state_patcher"
+_FIELD_LABELS = {
+    "prompt_name": "Prompt",
+    "model_choice": "Model key",
+    "campaign_path": "Campaign path",
+    "mode_choice": "Mode",
+    "competitor_source": "Competitor source",
+    "campaign_id_input": "Campaign ID",
+}
+
+
 # ---------------------------------------------------------------------------
-# Main CLI
+# Interactive input collection
 # ---------------------------------------------------------------------------
 
-def main() -> None:
-    header("State Experiment Generator")
-
+def _collect_inputs() -> Dict[str, Any]:
+    """Collect all interactive inputs, return as a config dict."""
     # 1. Prompt name
     prompt_name = prompt_string("Prompt name (from Langfuse)", default="state_update_prompt")
 
@@ -1839,23 +1889,12 @@ def main() -> None:
     if model_choice not in AVAILABLE_MODELS:
         error(f"Invalid choice '{model_choice}'. Using default.")
         model_choice = DEFAULT_MODEL_KEY
-    selected = AVAILABLE_MODELS[model_choice]
-    llm_provider = selected["provider"]
-    llm_model = selected["model"]
-    llm_client_kwargs = selected.get("client_kwargs", {})
-    model_label = selected["label"]
-    success(f"Model: {model_label}")
 
     # 3. Campaign path
     campaign_path = prompt_string(
         "Campaign path (relative to customer_data/)",
         prefix="customer_data/",
     )
-    base_dir = (_PROJECT_ROOT / "customer_data" / campaign_path).resolve()
-    if not base_dir.exists():
-        error(f"Directory not found: {base_dir}")
-        sys.exit(1)
-    success(f"Using: {base_dir}")
 
     # 4. Mode selection
     print(f"\n{C.BOLD}Processing mode:{C.RESET}")
@@ -1867,6 +1906,72 @@ def main() -> None:
     if mode_choice not in ("1", "2", "3", "4"):
         error(f"Invalid choice '{mode_choice}'. Using default.")
         mode_choice = "2"
+
+    # 5. Competitor source
+    competitor_source = prompt_choice(
+        "Competitor data source?",
+        [
+            "Production Supabase (env vars)",
+            "Local Supabase (http://127.0.0.1:54321)",
+            "Local JSON file",
+            "Skip (no competitors)",
+        ],
+    )
+    campaign_id_input = ""
+    if competitor_source.startswith("Production") or competitor_source.startswith("Local Supabase"):
+        campaign_id_input = prompt_string("Supabase campaign_id", default="")
+
+    return {
+        "prompt_name": prompt_name,
+        "model_choice": model_choice,
+        "campaign_path": campaign_path,
+        "mode_choice": mode_choice,
+        "competitor_source": competitor_source,
+        "campaign_id_input": campaign_id_input,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main CLI
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    header("State Experiment Generator")
+
+    # --- Config reuse ---
+    saved = load_last_config(_SCRIPT_NAME)
+    if saved:
+        header("Saved Configuration")
+        print_saved_summary(saved, _FIELD_LABELS)
+        if prompt_confirm("Reuse this configuration?"):
+            cfg = saved
+        else:
+            cfg = _collect_inputs()
+    else:
+        cfg = _collect_inputs()
+
+    # Unpack config
+    prompt_name = cfg["prompt_name"]
+    model_choice = cfg["model_choice"]
+    campaign_path = cfg["campaign_path"]
+    mode_choice = cfg["mode_choice"]
+    competitor_source = cfg.get("competitor_source", "Skip")
+    campaign_id_input = cfg.get("campaign_id_input", "")
+
+    # Derive model settings
+    selected = AVAILABLE_MODELS.get(model_choice, AVAILABLE_MODELS[DEFAULT_MODEL_KEY])
+    llm_provider = selected["provider"]
+    llm_model = selected["model"]
+    llm_client_kwargs = selected.get("client_kwargs", {})
+    model_label = selected["label"]
+    success(f"Model: {model_label}")
+
+    # Validate campaign path
+    base_dir = (_PROJECT_ROOT / "customer_data" / campaign_path).resolve()
+    if not base_dir.exists():
+        error(f"Directory not found: {base_dir}")
+        sys.exit(1)
+    success(f"Using: {base_dir}")
 
     # Init Langfuse (needed for prompt compilation in both modes)
     langfuse_client = init_langfuse(push_to_langfuse=True)
@@ -1924,18 +2029,7 @@ def main() -> None:
     competitor_ids: List[str] = []
     provider_lookup: Optional[Callable[[str], Optional[str]]] = None
 
-    competitor_source = prompt_choice(
-        "Competitor data source?",
-        [
-            "Production Supabase (env vars)",
-            "Local Supabase (http://127.0.0.1:54321)",
-            "Local JSON file",
-            "Skip (no competitors)",
-        ],
-    )
-
     if competitor_source.startswith("Production"):
-        campaign_id_input = prompt_string("Supabase campaign_id", default="")
         if campaign_id_input:
             try:
                 from services.supabase_client import SupabaseService
@@ -1958,7 +2052,6 @@ def main() -> None:
                 warn(f"Failed to load competitors from Supabase: {exc}")
 
     elif competitor_source.startswith("Local Supabase"):
-        campaign_id_input = prompt_string("Supabase campaign_id", default="")
         if campaign_id_input:
             try:
                 from services.supabase_client import SupabaseService
@@ -2040,6 +2133,7 @@ def main() -> None:
         print(f"  Run name:   {C.CYAN}{run_name}{C.RESET}")
         print()
 
+        save_last_config(_SCRIPT_NAME, cfg)
         if not prompt_confirm("Proceed?"):
             info("Aborted.")
             sys.exit(0)
@@ -2130,6 +2224,7 @@ def main() -> None:
         print(f"  Run name:     {C.CYAN}{run_name}{C.RESET}")
         print()
 
+        save_last_config(_SCRIPT_NAME, cfg)
         if not prompt_confirm("Proceed?"):
             info("Aborted.")
             sys.exit(0)
@@ -2187,6 +2282,7 @@ def main() -> None:
             print(f"    {audio_stem}: {len(conv.utterances)} utterances, {len(indices)} steps")
         print()
 
+        save_last_config(_SCRIPT_NAME, cfg)
         if not prompt_confirm("Proceed?"):
             info("Aborted.")
             sys.exit(0)
@@ -2305,6 +2401,7 @@ def main() -> None:
         print(f"  Run name:     {C.CYAN}{run_name}{C.RESET}")
         print()
 
+        save_last_config(_SCRIPT_NAME, cfg)
         if not prompt_confirm("Proceed?"):
             info("Aborted.")
             sys.exit(0)
