@@ -518,14 +518,21 @@ def append_turn_to_history(
 # ---------------------------------------------------------------------------
 
 def run_gating_experiment(cfg: Dict[str, Any]) -> None:
-    """Run a gating experiment with transcript_window input mode."""
+    """Run a gating experiment with transcript_window or multi_turn input mode."""
     header("Gating Response Experiment")
 
     prompt_name = cfg["prompt_name"]
     model_choice = cfg["model_choice"]
     input_mode = cfg.get("input_mode", "transcript_window")
     transcript_window = cfg.get("transcript_window", 0)
+    turn_window = cfg.get("turn_window", 0)
     include_state = cfg.get("include_state", True)
+
+    # Unified window value for display
+    if input_mode == "multi_turn":
+        active_window = turn_window
+    else:
+        active_window = transcript_window
 
     selected = AVAILABLE_MODELS[model_choice]
     llm_provider = selected["provider"]
@@ -630,7 +637,7 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
     run_name = prompt_string("Run name", default=default_run)
 
     # Summary
-    window_str = "unlimited" if not transcript_window else str(transcript_window)
+    window_str = "unlimited" if not active_window else str(active_window)
     header("Experiment Summary")
     print(f"  Prompt:       {C.CYAN}{prompt_name} (v{prompt_version}){C.RESET}")
     print(f"  Model:        {C.CYAN}{model_label} ({llm_model}){C.RESET}")
@@ -661,7 +668,7 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
         audio_name=audio_ref,
         state_source=state_path.name,
         input_mode=input_mode,
-        transcript_window=transcript_window,
+        transcript_window=active_window,
         tool_names=tool_names,
         run_name=run_name,
         thinking=thinking_desc,
@@ -670,11 +677,12 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
     success(f"TXT log: {txt_path}")
 
     # -------------------------------------------------------------------
-    # Main loop — transcript_window input mode
+    # Main loop
     # -------------------------------------------------------------------
     gate_decisions: List[str] = []      # decision string per customer turn
     reasoning_log: List[str] = []
     tool_calls_log: List[List[Dict]] = []
+    chat_history: List[Dict] = []       # multi_turn: accumulated messages
     prev_utterance_index = -1
     step_count = 0
     total_ttft = 0.0
@@ -695,14 +703,6 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
             prev_utterance_index = utterance_index
             continue
 
-        # Build old_transcript with injected decisions (up to previous step)
-        old_end = new_start - 1
-        old_transcript = build_old_transcript_with_decisions(
-            utterances, old_end, labels, gate_decisions,
-            customer_speaker_id=cid,
-            window=transcript_window,
-        )
-
         # Look up accumulated state for this step
         current_state = initial_state
         for s in steps:
@@ -715,22 +715,50 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
         if include_state:
             state_json = json.dumps(current_state, ensure_ascii=False, indent=2)
 
-        # Build single-turn user message
-        user_parts: List[str] = []
-        if old_transcript.strip():
-            user_parts.append(f"<old_transcript>\n{old_transcript}\n</old_transcript>")
-        if state_json:
-            user_parts.append(f"<current_state>\n{state_json}\n</current_state>")
-        user_parts.append(f"<new_transcript>\n{new_transcript}\n</new_transcript>")
-        user_content = "\n\n".join(user_parts)
+        # ----- Mode-specific message construction -----
+        if input_mode == "multi_turn":
+            # User message: only current_state + new_transcript
+            user_parts: List[str] = []
+            if state_json:
+                user_parts.append(f"<current_state>\n{state_json}\n</current_state>")
+            user_parts.append(f"<new_transcript>\n{new_transcript}\n</new_transcript>")
+            user_content = "\n\n".join(user_parts)
 
-        call_messages = [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": user_content},
-        ]
+            # Build messages: system + windowed history + new user message
+            windowed = get_windowed_history(chat_history, turn_window)
+            call_messages = [
+                {"role": "system", "content": system_instruction},
+                *windowed,
+                {"role": "user", "content": user_content},
+            ]
+            history_turns = len([m for m in windowed if m["role"] == "user"])
+            old_transcript = ""
+        else:
+            # transcript_window: rebuild old_transcript with decisions
+            old_end = new_start - 1
+            old_transcript = build_old_transcript_with_decisions(
+                utterances, old_end, labels, gate_decisions,
+                customer_speaker_id=cid,
+                window=transcript_window,
+            )
+            user_parts: List[str] = []
+            if old_transcript.strip():
+                user_parts.append(f"<old_transcript>\n{old_transcript}\n</old_transcript>")
+            if state_json:
+                user_parts.append(f"<current_state>\n{state_json}\n</current_state>")
+            user_parts.append(f"<new_transcript>\n{new_transcript}\n</new_transcript>")
+            user_content = "\n\n".join(user_parts)
+
+            call_messages = [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_content},
+            ]
+            history_turns = None
 
         info(f"Step {step}: utterances {new_start}-{new_end}")
         print(f"  {C.DIM}{new_transcript[:120]}{'...' if len(new_transcript) > 120 else ''}{C.RESET}")
+        if history_turns is not None:
+            print(f"  {C.DIM}(history: {history_turns} turns){C.RESET}")
 
         # Call LLM
         try:
@@ -762,6 +790,12 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
         reasoning_log.append(reasoning)
         tool_calls_log.append(step_tool_calls)
 
+        # Append to chat history (multi_turn mode)
+        if input_mode == "multi_turn":
+            append_turn_to_history(
+                chat_history, user_content, reasoning, step_tool_calls, step,
+            )
+
         # Count by function name (or NOTHING)
         if step_tool_calls:
             fn_name = step_tool_calls[0]["name"]
@@ -783,6 +817,7 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
             local_file, step, new_start, new_end, ttft_ms, e2e_ms,
             old_transcript, new_transcript, state_json,
             decision, reasoning, step_tool_calls,
+            history_turns=history_turns,
         )
         local_file.flush()
         step_count += 1
@@ -815,7 +850,7 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
         "prompt": f"{prompt_name} (v{prompt_version})",
         "model": model_label,
         "input_mode": input_mode,
-        "transcript_window": transcript_window if transcript_window else "unlimited",
+        "window": active_window if active_window else "unlimited",
         "decisions": gate_decisions,
         "reasoning": reasoning_log,
     }
