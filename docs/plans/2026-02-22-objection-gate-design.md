@@ -5,9 +5,18 @@
 
 ## Goal
 
-Create a lightweight, latency-optimized prompt (`objection_gate`) that runs on GPT-OSS 120B via Baseten to detect customer objections in live sales calls. Target: <500ms E2E.
+Create a lightweight, latency-optimized prompt (`objection_gate`) that runs on GPT-OSS 120B via Baseten to detect customer objections in live sales calls and decide whether to surface a coaching hint. Target: <500ms E2E.
 
-This is a stripped-down alternative to `check_move` which handles 4 signal types and runs at ~2.5s E2E. `objection_gate` only detects objections and outputs a deduplication-friendly ID.
+This is a stripped-down alternative to `check_move` which handles 4 signal types and runs at ~2.5s E2E. `objection_gate` only detects objections, outputs a deduplication-friendly ID, and makes a coaching decision (`hint=true/false`) based on whether the seller needs help.
+
+## Coaching Philosophy
+
+Based on `philosophy_v2.md`. The coach is a **game-day coach** — tactical, not pedagogical. It deploys plays, not explanations.
+
+- **Silence as default**: Most turns produce no output. The coach earns the seller's attention by spending it rarely and well.
+- **Attention budget**: Every hint costs the seller a context-switch from listening to reading. Only worth it when it would advance the sale.
+- **Not all objections need hints**: If the seller is already handling the objection, `hint=false`. The objection is still tracked for dedup/analytics, but no coaching intervention is triggered.
+- **hint=true criteria**: (1) Seller is stuck/repeating, (2) Seller ignores or talks past the objection, (3) New unaddressed objection the seller hasn't engaged with.
 
 ## Approach
 
@@ -27,7 +36,7 @@ GPT-OSS was specifically trained on tool calling (Harmony format) and matches o4
 
 ## System Prompt
 
-~120 tokens. "Reasoning: low" as first line to minimize internal chain-of-thought.
+~180 tokens. "Reasoning: low" as first line to minimize internal chain-of-thought.
 
 ```
 Reasoning: low
@@ -37,18 +46,25 @@ Du lytter til et salgsopkald. Vurdér kundens seneste tur.
 ## flag_objection
 Kunden modstår SÆLGERENS tilbud. Siger nej, afviser pris, afviser at skifte.
 
+hint=true KUN hvis sælgeren har brug for hjælp:
+- Sælger virker fastlåst eller gentager sig
+- Sælger overser indvendingen eller taler forbi den
+- Indvendingen er ny og sælgeren har ikke adresseret den
+
+hint=false hvis sælgeren allerede håndterer det.
+
 IKKE indvending:
 - Klager over nuværende udbyder
 - Spørgsmål eller opklaring
 - Bekræftelser, ja, persondata
 
 ## no_action
-Alt andet.
+Alt andet. De fleste ture.
 ```
 
 ## Tool Schema
 
-Two tools, minimal fields. No `reasoning` parameter — biggest latency win vs check_move.
+Two tools, minimal fields. No `reasoning` parameter — biggest latency win vs check_move. `hint` boolean on `flag_objection` encodes the coaching decision.
 
 ```json
 [
@@ -59,12 +75,16 @@ Two tools, minimal fields. No `reasoning` parameter — biggest latency win vs c
       "description": "Kunden modstår sælgerens tilbud.",
       "parameters": {
         "type": "object",
-        "required": ["id"],
+        "required": ["id", "hint"],
         "additionalProperties": false,
         "properties": {
           "id": {
             "type": "string",
             "description": "snake_case label: binding, pris, timing, ingen_interesse, etc."
+          },
+          "hint": {
+            "type": "boolean",
+            "description": "true = sælger har brug for hjælp med denne indvending"
           }
         }
       }
@@ -122,6 +142,8 @@ The model outputs a free-form snake_case `id` (e.g. `binding`, `pris`, `timing`,
 ## Key Design Decisions
 
 - **No reasoning field**: Eliminating the `reasoning` parameter from tool args saves ~30-50 output tokens per call
+- **hint boolean**: Encodes the coaching decision (should we surface a hint?) as a single boolean rather than a separate tool. Adds ~3-5 output tokens — negligible latency impact.
+- **Coaching rules in prompt**: Three crisp criteria for `hint=true` distill the game-day coach philosophy into rules the model can evaluate with minimal reasoning
 - **No state injection**: Dedup happens downstream, keeping input tokens minimal
 - **"Reasoning: low"**: Minimizes GPT-OSS internal chain-of-thought tokens
 - **Negative examples in prompt**: Explicit "NOT objection" list prevents the most common false positive (complaints about current provider)

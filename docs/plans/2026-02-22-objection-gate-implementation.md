@@ -28,13 +28,20 @@ Du lytter til et salgsopkald. Vurdér kundens seneste tur.
 ## flag_objection
 Kunden modstår SÆLGERENS tilbud. Siger nej, afviser pris, afviser at skifte.
 
+hint=true KUN hvis sælgeren har brug for hjælp:
+- Sælger virker fastlåst eller gentager sig
+- Sælger overser indvendingen eller taler forbi den
+- Indvendingen er ny og sælgeren har ikke adresseret den
+
+hint=false hvis sælgeren allerede håndterer det.
+
 IKKE indvending:
 - Klager over nuværende udbyder
 - Spørgsmål eller opklaring
 - Bekræftelser, ja, persondata
 
 ## no_action
-Alt andet.
+Alt andet. De fleste ture.
 ```
 
 **Step 2: Create the tool schema file**
@@ -50,12 +57,16 @@ Create `prompts/objection_gate/v1_tools.json`:
       "description": "Kunden modstår sælgerens tilbud.",
       "parameters": {
         "type": "object",
-        "required": ["id"],
+        "required": ["id", "hint"],
         "additionalProperties": false,
         "properties": {
           "id": {
             "type": "string",
             "description": "snake_case label: binding, pris, timing, ingen_interesse, etc."
+          },
+          "hint": {
+            "type": "boolean",
+            "description": "true = sælger har brug for hjælp med denne indvending"
           }
         }
       }
@@ -199,7 +210,7 @@ When prompted:
 Check the output TXT file in `experiments/gating_response/`:
 - TTFT should be ~150-250ms
 - E2E should be <500ms
-- Tool calls should parse correctly (either `flag_objection(id=...)` or `no_action()`)
+- Tool calls should parse correctly (either `flag_objection(id=..., hint=true/false)` or `no_action()`)
 - No `NOTHING` entries (which would indicate tool calling failed and fell back to text)
 
 **Step 3: If prompt isn't in Langfuse yet, test with local prompt**
