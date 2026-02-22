@@ -60,6 +60,7 @@ _FIELD_LABELS = {
     "model_choice": "Model key",
     "input_mode": "Input mode",
     "transcript_window": "Transcript window",
+    "turn_window": "Turn window",
     "include_state": "Include state",
 }
 
@@ -447,6 +448,62 @@ def format_decision(tool_calls: List[Dict]) -> str:
         args_str = ", ".join(f'{k}="{v}"' for k, v in args.items())
         return f"{name}({args_str})"
     return f"{name}()"
+
+
+# ---------------------------------------------------------------------------
+# Multi-turn chat history helpers
+# ---------------------------------------------------------------------------
+
+def get_windowed_history(chat_history: List[Dict], window: int) -> List[Dict]:
+    """Return the last ``window`` turns from chat history. 0 = unlimited.
+
+    A "turn" starts at each user message and includes everything until the
+    next user message (assistant reply + optional tool-result messages).
+    """
+    if window <= 0 or not chat_history:
+        return list(chat_history)
+    turn_starts = [i for i, m in enumerate(chat_history) if m["role"] == "user"]
+    if len(turn_starts) <= window:
+        return list(chat_history)
+    return list(chat_history[turn_starts[-window]:])
+
+
+def append_turn_to_history(
+    chat_history: List[Dict],
+    user_content: str,
+    assistant_content: str,
+    tool_calls: List[Dict],
+    step: int,
+) -> None:
+    """Append one user/assistant turn to chat history.
+
+    When the assistant called tools, the proper OpenAI multi-turn format is
+    used: assistant message with ``tool_calls`` followed by ``tool`` role
+    messages carrying a dummy acknowledgement.
+    """
+    chat_history.append({"role": "user", "content": user_content})
+    if tool_calls:
+        formatted = []
+        for i, tc in enumerate(tool_calls):
+            call_id = f"call_{step}_{i}"
+            formatted.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": tc["name"], "arguments": json.dumps(tc["args"])},
+            })
+        chat_history.append({
+            "role": "assistant",
+            "content": assistant_content,
+            "tool_calls": formatted,
+        })
+        for fc in formatted:
+            chat_history.append({
+                "role": "tool",
+                "tool_call_id": fc["id"],
+                "content": "ok",
+            })
+    else:
+        chat_history.append({"role": "assistant", "content": assistant_content})
 
 
 # ---------------------------------------------------------------------------
