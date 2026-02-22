@@ -33,19 +33,22 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 os.chdir(_PROJECT_ROOT)
 
+from openai import OpenAI  # noqa: E402
 from services.langfuse import init_langfuse, _with_rate_limit_backoff  # noqa: E402
 from services.llm_client import _PROVIDER_DEFAULTS  # noqa: E402
+from utils import load_env_value  # noqa: E402
 from cli_config import save_last_config, load_last_config, print_saved_summary  # noqa: E402
 from run_experiments import (  # noqa: E402
     C, info, success, warn, error, header, progress,
     prompt_string, prompt_choice, prompt_confirm,
-    call_gate_llm,
     AVAILABLE_MODELS, DEFAULT_MODEL_KEY,
     format_utterances,
     discover_state_files, load_state_file, infer_campaign_dir,
     load_conversation, load_speaker_map, speaker_label_map,
-    get_customer_speaker_id, compute_customer_utterance_indices,
     fmt_footer, _RULE, _THIN_RULE,
+)
+from run_state_patcher import (  # noqa: E402
+    get_customer_speaker_id, compute_customer_utterance_indices,
 )
 
 # ---------------------------------------------------------------------------
@@ -59,6 +62,120 @@ _FIELD_LABELS = {
     "transcript_window": "Transcript window",
     "include_state": "Include state",
 }
+
+
+# ---------------------------------------------------------------------------
+# LLM caller with function/tool calling support
+# ---------------------------------------------------------------------------
+
+def call_gate_llm(
+    messages: List[Dict[str, str]],
+    provider: str,
+    model: str,
+    tools: List[Dict],
+    client_kwargs: Optional[Dict] = None,
+) -> Dict[str, Any]:
+    """Call LLM with tool definitions and return content + tool_calls + timing.
+
+    Returns {
+        "content": str,
+        "tool_calls": [{"name": str, "args": dict}, ...],
+        "ttft_ms": float,
+        "e2e_ms": float,
+    }
+
+    Supports Groq and Fireworks (OpenAI-compatible) with streaming.
+    """
+    merged_kw = client_kwargs or {}
+
+    if provider == "groq":
+        from groq import Groq
+
+        api_key = load_env_value("GROQ_API_KEY")
+        if not api_key:
+            raise ValueError("GROQ_API_KEY is required")
+
+        client = Groq(api_key=api_key)
+        kwargs: dict = dict(
+            model=model,
+            messages=list(messages),
+            tools=tools,
+            temperature=merged_kw.get("temperature", 1),
+            max_completion_tokens=merged_kw.get("max_completion_tokens", 8192),
+            top_p=merged_kw.get("top_p", 1),
+        )
+        reasoning = merged_kw.get("reasoning_effort")
+        if reasoning is not None:
+            kwargs["reasoning_effort"] = reasoning
+
+        t0 = time.perf_counter()
+        response = client.chat.completions.create(**kwargs)
+        e2e_ms = (time.perf_counter() - t0) * 1000
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        tool_calls = []
+        if choice.message.tool_calls:
+            for tc in choice.message.tool_calls:
+                args = json.loads(tc.function.arguments) if tc.function.arguments else {}
+                tool_calls.append({"name": tc.function.name, "args": args})
+
+        return {"content": content, "tool_calls": tool_calls, "ttft_ms": e2e_ms, "e2e_ms": e2e_ms}
+
+    if provider == "fireworks":
+        api_key = load_env_value("FIREWORKS_API_KEY")
+        if not api_key:
+            raise ValueError("FIREWORKS_API_KEY is required")
+
+        client = OpenAI(api_key=api_key, base_url="https://api.fireworks.ai/inference/v1")
+        kwargs: dict = dict(
+            model=model,
+            messages=list(messages),
+            tools=tools,
+            temperature=merged_kw.get("temperature", 0.6),
+            max_tokens=merged_kw.get("max_tokens", 4000),
+            top_p=merged_kw.get("top_p", 1),
+        )
+
+        t0 = time.perf_counter()
+        response = client.chat.completions.create(**kwargs)
+        e2e_ms = (time.perf_counter() - t0) * 1000
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        tool_calls = []
+        if choice.message.tool_calls:
+            for tc in choice.message.tool_calls:
+                args = json.loads(tc.function.arguments) if tc.function.arguments else {}
+                tool_calls.append({"name": tc.function.name, "args": args})
+
+        return {"content": content, "tool_calls": tool_calls, "ttft_ms": e2e_ms, "e2e_ms": e2e_ms}
+
+    # OpenAI-compatible fallback (Mistral, OpenAI, etc.)
+    api_key = load_env_value("OPENAI_API_KEY")
+    base_url = merged_kw.pop("base_url", None)
+    client = OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+    kwargs: dict = dict(
+        model=model,
+        messages=list(messages),
+        tools=tools,
+        temperature=merged_kw.get("temperature", 0.7),
+        max_tokens=merged_kw.get("max_tokens", 4000),
+    )
+
+    t0 = time.perf_counter()
+    response = client.chat.completions.create(**kwargs)
+    e2e_ms = (time.perf_counter() - t0) * 1000
+
+    choice = response.choices[0]
+    content = choice.message.content or ""
+    tool_calls = []
+    if choice.message.tool_calls:
+        for tc in choice.message.tool_calls:
+            args = json.loads(tc.function.arguments) if tc.function.arguments else {}
+            tool_calls.append({"name": tc.function.name, "args": args})
+
+    return {"content": content, "tool_calls": tool_calls, "ttft_ms": e2e_ms, "e2e_ms": e2e_ms}
 
 
 # ---------------------------------------------------------------------------
