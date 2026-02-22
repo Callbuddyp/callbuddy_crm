@@ -157,3 +157,107 @@ def build_old_transcript_with_decisions(
         parts.append(text)
 
     return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# TXT log formatting
+# ---------------------------------------------------------------------------
+
+def fmt_file_header(
+    prompt_name: str,
+    prompt_version: int,
+    model_label: str,
+    llm_model: str,
+    audio_name: str,
+    state_source: str,
+    input_mode: str,
+    transcript_window: int,
+    tool_names: List[str],
+    run_name: str,
+    thinking: Optional[str] = None,
+) -> str:
+    window_str = "unlimited" if not transcript_window else str(transcript_window)
+    parts = [
+        f"{_RULE}\n",
+        f"  GATING RESPONSE EXPERIMENT LOG\n",
+        f"{_RULE}\n",
+        f"  Prompt:       {prompt_name} (v{prompt_version})\n",
+        f"  Model:        {model_label} ({llm_model})\n",
+    ]
+    if thinking:
+        parts.append(f"  Thinking:     {thinking}\n")
+    parts.extend([
+        f"  Input mode:   {input_mode} (window: {window_str})\n",
+        f"  Tools:        {', '.join(tool_names)}\n",
+        f"  Conversation: {audio_name}\n",
+        f"  State source: {state_source}\n",
+        f"  Run:          {run_name}\n",
+        f"{_RULE}\n",
+    ])
+    return "".join(parts)
+
+
+def write_step(
+    f,
+    step: int,
+    new_start: int,
+    new_end: int,
+    ttft_ms: float,
+    e2e_ms: float,
+    old_transcript: str,
+    new_transcript: str,
+    state_json: Optional[str],
+    decision: str,
+    reasoning: str,
+    tool_calls: List[Dict],
+) -> None:
+    """Write one gating experiment step to the TXT log.
+
+    Shows: old_transcript (what context the model saw), new_transcript,
+    state (if included), gate decision, and reasoning.
+    """
+    f.write(f"\n\n[Step {step} · Utterances {new_start}–{new_end}"
+            f" · {ttft_ms:.0f}ms TTFT · {e2e_ms:.0f}ms E2E]\n\n")
+
+    # Old transcript (context the model received)
+    if old_transcript.strip():
+        f.write("    ╭─ Old Transcript\n")
+        for line in old_transcript.splitlines():
+            f.write(f"    │  {line}\n")
+        f.write("    ╰─\n\n")
+
+    # New transcript
+    f.write("    ╭─ New Transcript\n")
+    for line in new_transcript.splitlines():
+        f.write(f"    │  {line}\n")
+    f.write("    ╰─\n\n")
+
+    # State (if included)
+    if state_json:
+        # Truncate for readability in the log
+        state_preview = state_json if len(state_json) < 2000 else state_json[:2000] + "\n... (truncated)"
+        f.write("    ╭─ State\n")
+        for line in state_preview.splitlines():
+            f.write(f"    │  {line}\n")
+        f.write("    ╰─\n\n")
+
+    # Gate decision
+    f.write("    ╭─ Gate Decision\n")
+    if tool_calls:
+        for tc in tool_calls:
+            args = tc["args"]
+            if args:
+                args_str = ", ".join(f'{k}="{v}"' for k, v in args.items())
+                f.write(f"    │  {tc['name']}({args_str})\n")
+            else:
+                f.write(f"    │  {tc['name']}()\n")
+    else:
+        f.write(f"    │  {decision}\n")
+    f.write("    ╰─\n")
+
+    # Reasoning
+    if reasoning:
+        f.write("\n    ╭─ Reasoning\n")
+        for line in reasoning.splitlines():
+            f.write(f"    │  {line}\n")
+        f.write("    ╰─\n")
