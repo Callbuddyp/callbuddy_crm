@@ -659,3 +659,32 @@ def run_gating_experiment(cfg: Dict[str, Any]) -> None:
 
     langfuse_client.flush()
     header("Done!")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    header("Gating Response Experiment")
+
+    # Config reuse
+    saved = load_last_config(_SCRIPT_NAME)
+    if saved:
+        header("Saved Configuration")
+        print_saved_summary(saved, _FIELD_LABELS)
+        if prompt_confirm("Reuse this configuration?"):
+            cfg = saved
+        else:
+            cfg = None
+    else:
+        cfg = None
+
+    if cfg is None:
+        cfg = collect_inputs()
+
+    run_gating_experiment(cfg)
+
+
+if __name__ == "__main__":
+    main()
