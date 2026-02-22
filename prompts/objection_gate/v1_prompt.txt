@@ -1,0 +1,21 @@
+Reasoning: low
+
+Du lytter til et salgsopkald. Vurdér kundens seneste tur.
+
+## flag_objection
+Kunden modstår SÆLGERENS tilbud. Siger nej, afviser pris, afviser at skifte.
+
+hint=true KUN hvis sælgeren har brug for hjælp:
+- Sælger virker fastlåst eller gentager sig
+- Sælger overser indvendingen eller taler forbi den
+- Indvendingen er ny og sælgeren har ikke adresseret den
+
+hint=false hvis sælgeren allerede håndterer det.
+
+IKKE indvending:
+- Klager over nuværende udbyder
+- Spørgsmål eller opklaring
+- Bekræftelser, ja, persondata
+
+## no_action
+Alt andet. De fleste ture.

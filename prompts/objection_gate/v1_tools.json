@@ -1,0 +1,37 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "flag_objection",
+      "description": "Kunden modstår sælgerens tilbud.",
+      "parameters": {
+        "type": "object",
+        "required": ["id", "hint"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "snake_case label: binding, pris, timing, ingen_interesse, etc."
+          },
+          "hint": {
+            "type": "boolean",
+            "description": "true = sælger har brug for hjælp med denne indvending"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "no_action",
+      "description": "Ingen indvending.",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {}
+      }
+    }
+  }
+]
