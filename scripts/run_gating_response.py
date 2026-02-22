@@ -328,17 +328,21 @@ def write_step(
     decision: str,
     reasoning: str,
     tool_calls: List[Dict],
+    history_turns: Optional[int] = None,
 ) -> None:
     """Write one gating experiment step to the TXT log.
 
     Shows: old_transcript (what context the model saw), new_transcript,
     state (if included), gate decision, and reasoning.
+    For multi_turn mode, shows history turn count instead of old_transcript.
     """
     f.write(f"\n\n[Step {step} · Utterances {new_start}–{new_end}"
             f" · {ttft_ms:.0f}ms TTFT · {e2e_ms:.0f}ms E2E]\n\n")
 
-    # Old transcript (context the model received)
-    if old_transcript.strip():
+    # Context indicator
+    if history_turns is not None:
+        f.write(f"    History: {history_turns} turns\n\n")
+    elif old_transcript.strip():
         f.write("    ╭─ Old Transcript\n")
         for line in old_transcript.splitlines():
             f.write(f"    │  {line}\n")
