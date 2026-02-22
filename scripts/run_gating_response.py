@@ -404,28 +404,35 @@ def collect_inputs() -> Dict[str, Any]:
     # Input mode selection
     input_mode_idx = prompt_choice("Select input mode", [
         "transcript_window — old transcript with injected decisions + new transcript",
+        "multi_turn — chat history with user/assistant pairs",
     ])
-    input_mode = ["transcript_window"][input_mode_idx]
+    input_mode = ["transcript_window", "multi_turn"][input_mode_idx]
 
-    # Transcript window size
-    window_str = prompt_string(
-        "Transcript window (past customer turns, 0 = unlimited)", default="0"
-    )
+    # Window size (meaning depends on mode)
+    if input_mode == "multi_turn":
+        window_label = "Turn window (past user/assistant pairs, 0 = unlimited)"
+    else:
+        window_label = "Transcript window (past customer turns, 0 = unlimited)"
+    window_str = prompt_string(window_label, default="0")
     try:
-        transcript_window = int(window_str)
+        window_value = int(window_str)
     except ValueError:
-        transcript_window = 0
+        window_value = 0
 
     # State inclusion
     include_state = prompt_confirm("Include state in prompt?", default=True)
 
-    return {
+    cfg: Dict[str, Any] = {
         "prompt_name": prompt_name,
         "model_choice": model_choice,
         "input_mode": input_mode,
-        "transcript_window": transcript_window,
         "include_state": include_state,
     }
+    if input_mode == "multi_turn":
+        cfg["turn_window"] = window_value
+    else:
+        cfg["transcript_window"] = window_value
+    return cfg
 
 
 # ---------------------------------------------------------------------------
