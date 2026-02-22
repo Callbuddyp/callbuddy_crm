@@ -261,3 +261,50 @@ def write_step(
         for line in reasoning.splitlines():
             f.write(f"    │  {line}\n")
         f.write("    ╰─\n")
+
+
+# ---------------------------------------------------------------------------
+# CLI input collection
+# ---------------------------------------------------------------------------
+
+def collect_inputs() -> Dict[str, Any]:
+    """Collect all CLI inputs for the gating experiment."""
+    prompt_name = prompt_string("Gate prompt name (from Langfuse)")
+    if not prompt_name:
+        error("Prompt name is required.")
+        sys.exit(1)
+
+    print(f"\n{C.BOLD}Available models:{C.RESET}")
+    for key, entry in AVAILABLE_MODELS.items():
+        marker = " (default)" if key == DEFAULT_MODEL_KEY else ""
+        print(f"  {C.CYAN}{key}{C.RESET}) {entry['label']}{marker}")
+    model_choice = prompt_string("Select model", default=DEFAULT_MODEL_KEY)
+    if model_choice not in AVAILABLE_MODELS:
+        error(f"Invalid choice '{model_choice}'. Using default.")
+        model_choice = DEFAULT_MODEL_KEY
+
+    # Input mode selection
+    input_mode_idx = prompt_choice("Select input mode", [
+        "transcript_window — old transcript with injected decisions + new transcript",
+    ])
+    input_mode = ["transcript_window"][input_mode_idx]
+
+    # Transcript window size
+    window_str = prompt_string(
+        "Transcript window (past customer turns, 0 = unlimited)", default="0"
+    )
+    try:
+        transcript_window = int(window_str)
+    except ValueError:
+        transcript_window = 0
+
+    # State inclusion
+    include_state = prompt_confirm("Include state in prompt?", default=True)
+
+    return {
+        "prompt_name": prompt_name,
+        "model_choice": model_choice,
+        "input_mode": input_mode,
+        "transcript_window": transcript_window,
+        "include_state": include_state,
+    }
