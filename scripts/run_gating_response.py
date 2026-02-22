@@ -308,3 +308,25 @@ def collect_inputs() -> Dict[str, Any]:
         "transcript_window": transcript_window,
         "include_state": include_state,
     }
+
+
+# ---------------------------------------------------------------------------
+# Decision parsing — generic
+# ---------------------------------------------------------------------------
+
+def format_decision(tool_calls: List[Dict]) -> str:
+    """Format tool calls as a decision string.
+
+    No function called → "NOTHING"
+    Function called → "function_name()" or "function_name(arg1=val1, ...)"
+    Multiple functions → first one used.
+    """
+    if not tool_calls:
+        return "NOTHING"
+    tc = tool_calls[0]
+    name = tc["name"]
+    args = tc["args"]
+    if args:
+        args_str = ", ".join(f'{k}="{v}"' for k, v in args.items())
+        return f"{name}({args_str})"
+    return f"{name}()"
