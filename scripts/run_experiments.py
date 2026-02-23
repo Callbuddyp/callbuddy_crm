@@ -643,6 +643,142 @@ def call_gate_llm(
     return {"tool_calls": [], "content": content, "ttft_ms": e2e_ms, "e2e_ms": e2e_ms}
 
 
+@_retry_on_rate_limit
+def call_gate_llm_text(
+    messages: List[Dict],
+    provider: str,
+    model: str,
+    client_kwargs: Optional[Dict] = None,
+) -> Dict[str, Any]:
+    """Call LLM for text-only gate experiment (no tool calling).
+
+    Returns {
+        "content": str,      # raw text output
+        "ttft_ms": float,
+        "e2e_ms": float,
+    }
+    """
+    merged_kw = client_kwargs or {}
+
+    if provider == "groq":
+        from groq import Groq
+
+        api_key = load_env_value("GROQ_API_KEY")
+        if not api_key:
+            raise ValueError("GROQ_API_KEY is required")
+
+        groq_client = Groq(api_key=api_key)
+        kwargs: dict = dict(
+            model=model,
+            messages=list(messages),
+            temperature=merged_kw.get("temperature", 1),
+            max_completion_tokens=merged_kw.get("max_completion_tokens", 8192),
+            top_p=merged_kw.get("top_p", 1),
+            stream=True,
+        )
+        reasoning = merged_kw.get("reasoning_effort")
+        if reasoning is not None:
+            kwargs["reasoning_effort"] = reasoning
+        kwargs["reasoning_format"] = "parsed"
+
+        t0 = time.perf_counter()
+        stream = groq_client.chat.completions.create(**kwargs)
+        ttft_ms: Optional[float] = None
+        content_chunks: List[str] = []
+        reasoning_chunks: List[str] = []
+
+        for chunk in stream:
+            if ttft_ms is None:
+                ttft_ms = (time.perf_counter() - t0) * 1000
+            delta = chunk.choices[0].delta
+            if delta.content:
+                content_chunks.append(delta.content)
+            if getattr(delta, "reasoning", None):
+                reasoning_chunks.append(delta.reasoning)
+
+        e2e_ms = (time.perf_counter() - t0) * 1000
+        reasoning_text = "".join(reasoning_chunks)
+        content_text = "".join(content_chunks)
+        combined = f"<thinking>\n{reasoning_text}\n</thinking>\n{content_text}" if reasoning_text else content_text
+
+        return {"content": combined, "ttft_ms": ttft_ms or e2e_ms, "e2e_ms": e2e_ms}
+
+    # Fireworks, Mistral, Baseten — all use OpenAI-compatible API
+    if provider in ("fireworks", "fireworks-lite"):
+        api_key = load_env_value("FIREWORKS_API_KEY")
+        if not api_key:
+            raise ValueError("FIREWORKS_API_KEY is required")
+        base_url = "https://api.fireworks.ai/inference/v1"
+        default_temp = 0.6
+    elif provider == "mistral":
+        api_key = load_env_value("MISTRAL_API_KEY")
+        if not api_key:
+            raise ValueError("MISTRAL_API_KEY is required")
+        base_url = "https://api.mistral.ai/v1"
+        default_temp = 0.1
+    elif provider == "baseten":
+        api_key = load_env_value("BASETEN_API_KEY")
+        if not api_key:
+            raise ValueError("BASETEN_API_KEY is required")
+        base_url = "https://inference.baseten.co/v1"
+        default_temp = 0.6
+    else:
+        # Non-streaming fallback
+        client = get_llm_client(provider, **merged_kw)
+        t0 = time.perf_counter()
+        content = client.generate(messages=messages, model=model)
+        e2e_ms = (time.perf_counter() - t0) * 1000
+        return {"content": content, "ttft_ms": e2e_ms, "e2e_ms": e2e_ms}
+
+    oai_client = OpenAI(api_key=api_key, base_url=base_url)
+
+    oai_messages = list(messages)
+    # Fireworks reasoning prefix
+    if provider in ("fireworks", "fireworks-lite"):
+        reasoning_prefix = merged_kw.get("reasoning_prefix")
+        if reasoning_prefix:
+            for i, msg in enumerate(oai_messages):
+                if msg.get("role") == "system":
+                    oai_messages[i] = {**msg, "content": f"{reasoning_prefix}\n\n{msg['content']}"}
+                    break
+
+    oai_kwargs: dict = dict(
+        model=model,
+        messages=oai_messages,
+        temperature=merged_kw.get("temperature", default_temp),
+        max_tokens=merged_kw.get("max_tokens", 4000),
+        top_p=merged_kw.get("top_p", 1),
+        stream=True,
+    )
+    # Fireworks extra_body
+    if provider in ("fireworks", "fireworks-lite"):
+        oai_kwargs["presence_penalty"] = merged_kw.get("presence_penalty", 0)
+        oai_kwargs["frequency_penalty"] = merged_kw.get("frequency_penalty", 0)
+        oai_kwargs["extra_body"] = {
+            "top_k": merged_kw.get("top_k", 40),
+            **({"thinking_budget": merged_kw["thinking_budget"]} if "thinking_budget" in merged_kw else {}),
+        }
+
+    t0 = time.perf_counter()
+    stream = oai_client.chat.completions.create(**oai_kwargs)
+    ttft_ms_oai: Optional[float] = None
+    content_chunks_oai: List[str] = []
+
+    for chunk in stream:
+        if ttft_ms_oai is None:
+            ttft_ms_oai = (time.perf_counter() - t0) * 1000
+        delta = chunk.choices[0].delta
+        if getattr(delta, "content", None):
+            content_chunks_oai.append(delta.content)
+
+    e2e_ms = (time.perf_counter() - t0) * 1000
+    return {
+        "content": "".join(content_chunks_oai),
+        "ttft_ms": ttft_ms_oai or e2e_ms,
+        "e2e_ms": e2e_ms,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Langfuse prompt helpers
 # ---------------------------------------------------------------------------
